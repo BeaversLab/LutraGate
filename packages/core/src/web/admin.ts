@@ -44,6 +44,14 @@ export interface AdminDeps {
   invalidate?(): void;
   /** Injectable clock for tests. */
   now?(): number;
+  /**
+   * GET /admin/events 的适配器委托（server 形态返回 SSE 流）；缺省 → 404
+   * （Worker 形态不支持冷却推送，保持旧行为）。鉴权与角色门已在 handleAdmin
+   * 完成——administrator 专属（events 不在 USER_RESOURCES）。
+   */
+  events?(request: Request): Response | Promise<Response>;
+  /** reset_cooldown 落库后回调：清零适配器运行时冷却 map（server 注入 keyState.clearCooldown）。 */
+  onCooldownReset?(keyId: string): void;
 }
 
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
@@ -268,6 +276,11 @@ async function route(request: Request, deps: AdminDeps, ctx: {
   }
 
   switch (resource) {
+    case "events": {
+      // 冷却推送流（server 形态专属）：GET /admin/events，无子路径。
+      if (id !== undefined || request.method !== "GET") return null;
+      return deps.events ? deps.events(request) : null;
+    }
     case "me": {
       // GET /admin/me/grants：被分配的上游 key + 按授权可达的模型（可达性算法
       // 与 /v1/models 一致，multi-user ticket 04）。
@@ -459,17 +472,35 @@ async function providerViews(db: AdminDb): Promise<Array<Record<string, unknown>
   return rows.map((r) => ({ ...r, base_url: undefined, endpoints: byProvider.get(r.id as string) ?? {} }));
 }
 
+/** 优先走 AdminDb.batch 原子提交；未实现 batch 的测试替身退化为顺序执行。 */
+async function runAtomic(
+  db: AdminDb,
+  statements: ReadonlyArray<{ sql: string; params: unknown[] }>,
+): Promise<void> {
+  if (statements.length === 0) return;
+  if (db.batch) {
+    await db.batch(statements);
+    return;
+  }
+  for (const stmt of statements) {
+    await db.run(stmt.sql, stmt.params);
+  }
+}
+
 /** 整体替换某供应商的端点集（创建/更新共用）。 */
 async function replaceEndpoints(db: AdminDb, providerId: string, endpoints: Partial<Record<Protocol, string>>): Promise<void> {
-  await db.run("DELETE FROM provider_endpoint WHERE provider_id = ?", [providerId]);
+  const statements: Array<{ sql: string; params: unknown[] }> = [
+    { sql: "DELETE FROM provider_endpoint WHERE provider_id = ?", params: [providerId] },
+  ];
   for (const protocol of PROTOCOLS) {
     const url = endpoints[protocol];
     if (url === undefined) continue;
-    await db.run(
-      "INSERT INTO provider_endpoint (id, provider_id, protocol, base_url) VALUES (?, ?, ?, ?)",
-      [newId(), providerId, protocol, url],
-    );
+    statements.push({
+      sql: "INSERT INTO provider_endpoint (id, provider_id, protocol, base_url) VALUES (?, ?, ?, ?)",
+      params: [newId(), providerId, protocol, url],
+    });
   }
+  await runAtomic(db, statements);
 }
 
 async function listProviders(db: AdminDb): Promise<Response> {
@@ -593,15 +624,19 @@ async function updateKey(request: Request, db: AdminDb, deps: AdminDeps, now: ()
     daily_token_limit: patch.daily_token_limit ?? row.daily_token_limit,
     daily_request_limit: patch.daily_request_limit ?? row.daily_request_limit,
   };
-  // reset_cooldown：管理端异常恢复——清零冷却截止与失败计数（正常路径两者原值保留）。
+  // reset_cooldown：管理端异常恢复——清零冷却截止与失败计数（正常路径两者原值保留），
+  // 并通知适配器清运行时冷却 map（server 注入 onCooldownReset；缺省 = Worker，无运行时态可清）。
   const clearCooldown = patch.reset_cooldown === true;
+  const cooldownUntil = clearCooldown ? 0 : row.cooldown_until;
+  const failureCount = clearCooldown ? 0 : row.failure_count;
   await db.run(
     "UPDATE provider_key SET enabled = ?, daily_token_limit = ?, daily_request_limit = ?, management_credentials = ?, updated_at = ?, cooldown_until = ?, failure_count = ? WHERE id = ?",
-    [merged.enabled ? 1 : 0, merged.daily_token_limit, merged.daily_request_limit, credentialsValue, now(), clearCooldown ? 0 : row.cooldown_until, clearCooldown ? 0 : row.failure_count, id],
+    [merged.enabled ? 1 : 0, merged.daily_token_limit, merged.daily_request_limit, credentialsValue, now(), cooldownUntil, failureCount, id],
   );
   const { management_credentials: _auditCredentials, ...auditPatch } = patch;
   await writeAudit(db, now, actor, "key.update", id, auditPatch, deps);
-  return json({ id, ...merged, updated_at: now(), last_used_at: row.last_used_at ?? null });
+  if (clearCooldown) deps.onCooldownReset?.(id);
+  return json({ id, ...merged, cooldown_until: cooldownUntil, failure_count: failureCount, updated_at: now(), last_used_at: row.last_used_at ?? null });
 }
 
 // ---- mappings -------------------------------------------------------------------
@@ -974,14 +1009,17 @@ async function replaceUserGrants(
       return jsonError(404, "NOT_FOUND", `provider_key ${missing} not found`);
     }
   }
-  await db.run("DELETE FROM user_key_grant WHERE user_id = ?", [userId]);
   const ts = now();
+  const statements: Array<{ sql: string; params: unknown[] }> = [
+    { sql: "DELETE FROM user_key_grant WHERE user_id = ?", params: [userId] },
+  ];
   for (const entry of entries) {
-    await db.run(
-      "INSERT INTO user_key_grant (id, user_id, provider_key_id, daily_token_limit, daily_request_limit, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      [newId(), userId, entry.provider_key_id, entry.daily_token_limit, entry.daily_request_limit, ts],
-    );
+    statements.push({
+      sql: "INSERT INTO user_key_grant (id, user_id, provider_key_id, daily_token_limit, daily_request_limit, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      params: [newId(), userId, entry.provider_key_id, entry.daily_token_limit, entry.daily_request_limit, ts],
+    });
   }
+  await runAtomic(db, statements);
   await writeAudit(db, now, actor, "grants.replace", userId, { grants: entries }, deps);
   return json({ user_id: userId, grants: await userGrantViews(db, userId) });
 }
@@ -1028,7 +1066,7 @@ function epochWindow(params: URLSearchParams): { error: Response } | { from?: nu
 async function listLogs(db: AdminDb, url: URL, identity: AdminIdentity): Promise<Response> {
   const params = url.searchParams;
   const limitRaw = Number.parseInt(params.get("limit") ?? "50", 10);
-  const limit = Math.min(Math.max(Number.isNaN(limitRaw) ? 50 : limitRaw, 1), 100);
+  const limit = Math.min(Math.max(Number.isNaN(limitRaw) ? 50 : limitRaw, 1), 500);
 
   const conditions: string[] = [];
   const values: unknown[] = [];
@@ -1550,6 +1588,14 @@ async function getKeyUsage(deps: AdminDeps, keyId: string, refresh = false): Pro
     return jsonError(502, "UPSTREAM_ERROR", result.error);
   }
   const body = { key_id: keyId, provider_type: providerType, ...result.usage };
-  usageCache.set(keyId, { expiresAt: now() + USAGE_TTL_MS, body });
+  const currentNow = now();
+  for (const [k, v] of usageCache) {
+    if (v.expiresAt <= currentNow) usageCache.delete(k);
+  }
+  if (usageCache.size >= 500) {
+    const oldest = usageCache.keys().next().value;
+    if (oldest !== undefined) usageCache.delete(oldest);
+  }
+  usageCache.set(keyId, { expiresAt: currentNow + USAGE_TTL_MS, body });
   return json(body);
 }

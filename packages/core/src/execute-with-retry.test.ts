@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { GatewayConfig, ModelMapping, Provider, ProviderKey } from "@lutragate/shared";
 import type { Fetcher } from "./ports";
 import { InMemoryKeyState } from "./key-state";
+import type { FailureDetail } from "./key-events";
 import { NoChannelError, type SelectedChannel } from "./select-channel";
 import { executeWithRetry } from "./execute-with-retry";
 
@@ -448,5 +449,61 @@ describe("executeWithRetry: provider cooldown override (access-control 02)", () 
     expect(fetcher.requests).toHaveLength(3);
     // 第 3 次失败恰好达到默认阈值 → 进入默认 60s 冷却（v1.0 行为不变）。
     expect(keyState.cooldowns.get(KID_A1)).toBe(NOW + 60_000);
+  });
+});
+
+// ---- 失败现场上下文（冷却事件通知）------------------------------------------
+
+describe("executeWithRetry: failure context on cooldown trigger", () => {
+  const singleKey = () => configFor([provider()], [key()], [mapping()]);
+  let seen: Array<FailureDetail | undefined> = [];
+  const capturingKeyState = (threshold = 1) =>
+    new InMemoryKeyState({ threshold, onCooldown: (_keyId, _until, detail) => seen.push(detail) });
+
+  it("HTTP failure: kind http + status + provider identity + key hint", async () => {
+    seen = [];
+    const fetcher = scriptedFetcher([status(502)]);
+    // 阈值 1 + 单 key：首轮失败即冷却，重试轮抛 NoChannelError——detail 已在失败点入账。
+    await expect(
+      executeWithRetry({ ...baseArgs, config: singleKey(), fetcher, keyState: capturingKeyState(1) }),
+    ).rejects.toBeInstanceOf(NoChannelError);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({
+      providerId: PID_A,
+      providerName: "provider-a",
+      keyHint: "sk-1",
+      kind: "http",
+      status: 502,
+      error: "provider-a HTTP 502",
+      failures: 1,
+    });
+  });
+
+  it("429 counts as kind http with the status", async () => {
+    seen = [];
+    const fetcher = scriptedFetcher([status(429)]);
+    await expect(
+      executeWithRetry({ ...baseArgs, config: singleKey(), fetcher, keyState: capturingKeyState(1) }),
+    ).rejects.toBeInstanceOf(NoChannelError);
+    expect(seen[0]).toMatchObject({ kind: "http", status: 429, error: "provider-a HTTP 429" });
+  });
+
+  it("network error: kind network, no status", async () => {
+    seen = [];
+    const fetcher = scriptedFetcher([new TypeError("fetch failed")]);
+    await expect(
+      executeWithRetry({ ...baseArgs, config: singleKey(), fetcher, keyState: capturingKeyState(1) }),
+    ).rejects.toBeInstanceOf(NoChannelError);
+    expect(seen[0]).toMatchObject({ kind: "network", error: "provider-a network error: fetch failed", failures: 1 });
+    expect((seen[0] as { status?: number }).status).toBeUndefined();
+  });
+
+  it("timeout: kind timeout, error carries the timeout summary", async () => {
+    seen = [];
+    const fetcher = scriptedFetcher(["hang"]);
+    await expect(
+      executeWithRetry({ ...baseArgs, config: singleKey(), fetcher, keyState: capturingKeyState(1), timeoutMs: 50 }),
+    ).rejects.toBeInstanceOf(NoChannelError);
+    expect(seen[0]).toMatchObject({ kind: "timeout", error: "provider-a timed out after 50ms", failures: 1 });
   });
 });

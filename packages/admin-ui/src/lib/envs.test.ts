@@ -2,25 +2,21 @@ import { describe, expect, it } from "vitest";
 import {
   activeEnvOf,
   defaultGatewayUrl,
-  deleteEnvTokenEverywhere,
   emptyEnvState,
   envTokenKey,
   loadEnvState,
   loadEnvToken,
-  loadEnvTokenSecure,
   newEnvId,
   normalizeBaseUrl,
   removeEnv,
   saveEnvState,
   saveEnvToken,
-  saveEnvTokenSecure,
   setActiveEnv,
   upsertEnv,
   type EnvRecord,
   type EnvStoreState,
   type StorageLike,
 } from "./envs";
-import type { SecretStore } from "./secrets";
 
 function memoryStorage(): StorageLike {
   const map: Record<string, string> = {};
@@ -129,157 +125,6 @@ describe("token slots (web plaintext)", () => {
     saveEnvState(storage, upsertEnv(emptyEnvState(), env("e1", "家里")));
     saveEnvToken(storage, "e1", "lgm_secret");
     expect(storage.getItem("lutragate.environments")).not.toContain("lgm_secret");
-  });
-});
-
-describe("token slots (desktop secure)", () => {
-  it("derives the Keychain slot name per environment", () => {
-    expect(envTokenKey("e1")).toBe("management-token:e1");
-  });
-
-  /** 内存版 SecretStore：可模拟 Keychain 不可用（各操作抛错）并记录调用。 */
-  function fakeSecretStore(opts: { failGet?: boolean; failSet?: boolean; failDelete?: boolean } = {}) {
-    const map = new Map<string, string>();
-    const calls: string[] = [];
-    const store: SecretStore = {
-      get: async (key) => {
-        calls.push(`get:${key}`);
-        if (opts.failGet) throw new Error("keychain unavailable");
-        return map.get(key) ?? null;
-      },
-      set: async (key, value) => {
-        calls.push(`set:${key}:${value}`);
-        if (opts.failSet) throw new Error("keychain write failed");
-        map.set(key, value);
-      },
-      delete: async (key) => {
-        calls.push(`delete:${key}`);
-        if (opts.failDelete) throw new Error("keychain delete failed");
-        map.delete(key);
-      },
-    };
-    return { store, calls, peek: (k: string) => map.get(k) ?? null };
-  }
-
-  it("loads the token from its per-environment Keychain slot and scrubs plaintext residue", async () => {
-    const storage = memoryStorage();
-    saveEnvToken(storage, "e1", "lgm_stale");
-    const { store, peek } = fakeSecretStore();
-    await store.set(envTokenKey("e1"), "lgm_secure");
-
-    const state = await loadEnvTokenSecure(store, storage, "e1");
-
-    expect(state).toEqual({ token: "lgm_secure", degraded: false, readError: null });
-    // 安全副本在位：localStorage 不留双份秘密。
-    expect(loadEnvToken(storage, "e1")).toBe("");
-    expect(peek(envTokenKey("e1"))).toBe("lgm_secure");
-  });
-
-  it("keeps environments in separate slots — one env's token never leaks into another", async () => {
-    const storage = memoryStorage();
-    const { store } = fakeSecretStore();
-    await saveEnvTokenSecure(store, storage, "e1", "lgm_home");
-    await saveEnvTokenSecure(store, storage, "e2", "lgm_work");
-
-    expect(await loadEnvTokenSecure(store, storage, "e1")).toEqual({ token: "lgm_home", degraded: false, readError: null });
-    expect(await loadEnvTokenSecure(store, storage, "e2")).toEqual({ token: "lgm_work", degraded: false, readError: null });
-  });
-
-  it("degrades to the plaintext copy with a persistent warning when the Keychain is unavailable", async () => {
-    const storage = memoryStorage();
-    saveEnvToken(storage, "e1", "lgm_plain");
-    const { store } = fakeSecretStore({ failGet: true });
-
-    const state = await loadEnvTokenSecure(store, storage, "e1");
-
-    expect(state).toEqual({ token: "lgm_plain", degraded: true, readError: "keychain unavailable" });
-  });
-
-  it("surfaces a Keychain read failure instead of silently returning an empty token", async () => {
-    const { store } = fakeSecretStore({ failGet: true });
-
-    const state = await loadEnvTokenSecure(store, memoryStorage(), "e1");
-
-    expect(state.token).toBe("");
-    expect(state.readError).toBe("keychain unavailable");
-  });
-
-  it("returns an empty non-degraded state when nothing is stored anywhere", async () => {
-    const { store } = fakeSecretStore();
-    expect(await loadEnvTokenSecure(store, memoryStorage(), "e1")).toEqual({ token: "", degraded: false, readError: null });
-  });
-
-  it("saves into the per-env Keychain slot and keeps localStorage secret-free", async () => {
-    const storage = memoryStorage();
-    const { store, peek } = fakeSecretStore();
-
-    const result = await saveEnvTokenSecure(store, storage, "e1", "lgm_next");
-
-    expect(result).toEqual({ degraded: false });
-    expect(peek(envTokenKey("e1"))).toBe("lgm_next");
-    expect(loadEnvToken(storage, "e1")).toBe("");
-  });
-
-  it("falls back to plaintext localStorage and flags degraded when the Keychain write fails", async () => {
-    const storage = memoryStorage();
-    const { store } = fakeSecretStore({ failSet: true });
-
-    const result = await saveEnvTokenSecure(store, storage, "e1", "lgm_plain");
-
-    expect(result).toEqual({ degraded: true });
-    // 降级副本仍可被下次启动读到（不丢登录），且首写恢复路径会把它迁回 Keychain。
-    expect(loadEnvToken(storage, "e1")).toBe("lgm_plain");
-    expect((await loadEnvTokenSecure(store, storage, "e1")).degraded).toBe(true);
-  });
-
-  it("auto-migrates a degraded plaintext copy on the first successful Keychain write", async () => {
-    const storage = memoryStorage();
-    saveEnvToken(storage, "e1", "lgm_degraded");
-    const { store, peek } = fakeSecretStore();
-
-    const state = await loadEnvTokenSecure(store, storage, "e1");
-
-    expect(state).toEqual({ token: "lgm_degraded", degraded: false, readError: null });
-    expect(peek(envTokenKey("e1"))).toBe("lgm_degraded");
-    expect(loadEnvToken(storage, "e1")).toBe("");
-  });
-
-  it("clearing the token removes it from both stores", async () => {
-    const storage = memoryStorage();
-    const { store, peek } = fakeSecretStore();
-    await saveEnvTokenSecure(store, storage, "e1", "lgm_keep");
-
-    const result = await saveEnvTokenSecure(store, storage, "e1", "");
-
-    expect(result).toEqual({ degraded: false });
-    expect(peek(envTokenKey("e1"))).toBeNull();
-    expect(loadEnvToken(storage, "e1")).toBe("");
-  });
-
-  it("deleteEnvTokenEverywhere clears Keychain slot and degraded plaintext at once (multi-env 04)", async () => {
-    const storage = memoryStorage();
-    const { store, peek } = fakeSecretStore();
-    await store.set(envTokenKey("e1"), "lgm_secure");
-    saveEnvToken(storage, "e2", "lgm_degraded"); // 降级副本场景
-
-    await deleteEnvTokenEverywhere(store, storage, "e1");
-    await deleteEnvTokenEverywhere(store, storage, "e2");
-
-    expect(peek(envTokenKey("e1"))).toBeNull();
-    expect(peek(envTokenKey("e2"))).toBeNull();
-    expect(loadEnvToken(storage, "e1")).toBe("");
-    expect(loadEnvToken(storage, "e2")).toBe("");
-    // 全量清除（dev-stage 断言）：分槽表整体为空。
-    expect(storage.getItem("lutragate.env-tokens")).toBe("{}");
-  });
-
-  it("deleteEnvTokenEverywhere with no secret store (web) clears only the plaintext slot", async () => {
-    const storage = memoryStorage();
-    saveEnvToken(storage, "e1", "lgm_web");
-
-    await deleteEnvTokenEverywhere(null, storage, "e1");
-
-    expect(loadEnvToken(storage, "e1")).toBe("");
   });
 });
 

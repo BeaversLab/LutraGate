@@ -284,24 +284,36 @@ export function forwardStreamed(upstream: Response, hooks: StreamHooks = {}): Re
   const headers = copyFilteredHeaders(upstream.headers, STRIPPED_RESPONSE_HEADERS);
   const decoder = new TextDecoder();
   const reader = (upstream.body ?? new ReadableStream<Uint8Array>()).getReader();
+  // 防御 pull() 异常与 cancel() 并发/相继触发导致 onError/onFlush 重复调用。
+  let settled = false;
+  const finishFlush = () => {
+    if (settled) return;
+    settled = true;
+    hooks.onFlush?.();
+  };
+  const finishError = (reason: unknown) => {
+    if (settled) return;
+    settled = true;
+    hooks.onError?.(reason);
+  };
   const body = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         const { done, value } = await reader.read();
         if (done) {
-          hooks.onFlush?.();
+          finishFlush();
           controller.close();
           return;
         }
         hooks.onData?.(decoder.decode(value, { stream: true }));
         controller.enqueue(value);
       } catch (err) {
-        hooks.onError?.(err);
+        finishError(err);
         controller.error(err);
       }
     },
     cancel(reason) {
-      hooks.onError?.(reason);
+      finishError(reason);
       reader.cancel(reason);
     },
   });

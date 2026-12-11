@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { detectLocale, LOCALE_STORAGE_KEY, localeFromBrowserLanguage } from "./index";
 import { en } from "./en";
 import { zh } from "./zh";
-import { LOG_COLUMNS } from "../lib/logstore.sqlite";
+import { LOG_COLUMNS } from "../lib/csv";
 
 /** 嵌套资源包 → 点路径 key 集合（"app.title" 形式）。 */
 function flattenKeys(node: unknown, prefix = ""): string[] {

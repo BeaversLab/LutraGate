@@ -120,6 +120,8 @@ export class QuotaLedger {
   private readonly clock?: Clock;
   private readonly ttlMs: number;
   private readonly entries = new Map<string, UsageEntry>();
+  /** 跨日窗口切换时淘汰历史天条目，防长驻进程 entries 无限增长。 */
+  private lastWindowStart = 0;
   /** 场景级并发槽：access_key id → 在途请求数。 */
   private readonly inflight = new Map<string, number>();
 
@@ -133,6 +135,17 @@ export class QuotaLedger {
     return this.clock ? this.clock.now() : Date.now();
   }
 
+  private pruneStaleWindows(currentWindowStart: number): void {
+    if (this.lastWindowStart === currentWindowStart) return;
+    this.lastWindowStart = currentWindowStart;
+    const suffix = `|${currentWindowStart}`;
+    for (const k of this.entries.keys()) {
+      if (!k.endsWith(suffix)) {
+        this.entries.delete(k);
+      }
+    }
+  }
+
   /**
    * 准入检查：超限返回注明级别与种类的 message，否则 null。
    * 账本缺失或超过 TTL 才播种（一次索引读）；已超限则短路零读库；
@@ -144,6 +157,7 @@ export class QuotaLedger {
     }
     const now = this.now();
     const windowStart = dayWindowStart(now);
+    this.pruneStaleWindows(windowStart);
     const key = subjectKey(subject, windowStart);
     let entry = this.entries.get(key);
     if (entry !== undefined) {
@@ -168,6 +182,7 @@ export class QuotaLedger {
   add(subject: QuotaSubject, delta: { requests?: number; tokens?: number }): void {
     if ((delta.requests ?? 0) === 0 && (delta.tokens ?? 0) === 0) return;
     const windowStart = dayWindowStart(this.now());
+    this.pruneStaleWindows(windowStart);
     const key = subjectKey(subject, windowStart);
     const entry = this.entries.get(key) ?? { requests: 0, tokens: 0, seededAt: 0 };
     entry.requests += delta.requests ?? 0;

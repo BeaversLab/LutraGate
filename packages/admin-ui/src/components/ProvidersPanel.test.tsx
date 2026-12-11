@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { AdminApi, type KeyRow, type ProviderRow } from "../lib/api";
+import { KEY_COOLDOWN_EVENT } from "../lib/server-events";
 import { ProvidersPanel } from "./ProvidersPanel";
 
 const provider: ProviderRow = {
@@ -596,5 +597,36 @@ describe("ProvidersPanel dirty-close guard（#23）", () => {
     fireEvent.click(within(screen.getByRole("region", { name: "openai" })).getByRole("button", { name: "返回" }));
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "确认" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "编辑 openai" })).toBeTruthy());
+  });
+});
+
+// ---- 冷却推送（冷却推送 01）：事件触发刷新（无 toast，KeysPanel 独提示）-----------
+
+describe("ProvidersPanel cooldown push (冷却推送 01)", () => {
+  it("refreshes providers+keys when a cooldown event arrives; no toast of its own", async () => {
+    let keyFetches = 0;
+    const api = new AdminApi({
+      baseUrl: "http://gw.test", adminToken: "t",
+      fetcher: async (url) => {
+        if (url.endsWith("/admin/keys")) {
+          keyFetches += 1;
+          return jsonResponse([]);
+        }
+        return jsonResponse([provider]);
+      },
+    });
+    render(<ProvidersPanel api={api} />);
+    await screen.findByText("openai");
+    const baseline = keyFetches;
+    expect(baseline).toBeGreaterThan(0);
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(KEY_COOLDOWN_EVENT, {
+        detail: { type: "key.cooldown", key_id: "k1", cooldown_until: Date.now() + 60_000, failure_count: 3, provider_id: "p1", provider_name: "openai", key_hint: "9876", kind: "http", status: 502, error: "openai HTTP 502" },
+      }));
+    });
+    await waitFor(() => expect(keyFetches).toBeGreaterThan(baseline));
+    // 面板自身不出 toast（toast 只在 KeysPanel）。
+    expect(screen.queryByRole("status")).toBeNull();
   });
 });

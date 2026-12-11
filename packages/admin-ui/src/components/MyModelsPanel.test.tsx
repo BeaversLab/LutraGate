@@ -1,4 +1,3 @@
-import "fake-indexeddb/auto";
 import { describe, expect, it } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { AdminApi } from "../lib/api";

@@ -22,6 +22,10 @@ export interface ServerEnv {
    * hop (deploy behind a reverse proxy); otherwise unknown (null).
    */
   trustProxy: boolean;
+  /**
+   * 请求日志保留天数（LOG_RETENTION_DAYS，ADR-0006）：默认 14；0 表示永久保留不自动清理。
+   */
+  logRetentionDays?: number;
 }
 
 function parsePort(raw: string | undefined): number {
@@ -30,6 +34,15 @@ function parsePort(raw: string | undefined): number {
     throw new Error(`invalid PORT: ${raw}`);
   }
   return port;
+}
+
+function parseRetentionDays(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === "") return 14;
+  const days = Number.parseInt(raw, 10);
+  if (Number.isNaN(days) || days < 0) {
+    throw new Error(`invalid LOG_RETENTION_DAYS: ${raw}`);
+  }
+  return days;
 }
 
 export function loadEnv(
@@ -60,5 +73,6 @@ export function loadEnv(
     trustProxy: source.TRUST_PROXY === "1",
     tlsCertPath,
     tlsKeyPath,
+    logRetentionDays: parseRetentionDays(source.LOG_RETENTION_DAYS),
   };
 }

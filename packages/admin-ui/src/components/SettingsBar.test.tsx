@@ -185,21 +185,9 @@ describe("SettingsBar", () => {
     expect(screen.queryByText(/服务器版本/)).toBeNull();
   });
 
-  it("内嵌前端版本常显；桌面功能版本仅闭源壳注入时出现（open-core #36）", () => {
-    // Web 形态：无 __lutragateDesktopVersion 注入 → 只显示内嵌前端版本。
+  it("内嵌前端版本常显", () => {
     renderSingle();
     expect(screen.getByText(/内嵌前端：v/)).toBeTruthy();
     expect(screen.queryByText(/桌面功能/)).toBeNull();
-
-    // 桌面形态：闭源 license bootstrap 注入全局（裸版本号，i18n 键补 v 前缀）→ 追加版本行。
-    cleanup();
-    (window as unknown as Record<string, unknown>).__lutragateDesktopVersion = "0.1.0";
-    try {
-      renderSingle();
-      expect(screen.getByText("桌面功能：v0.1.0")).toBeTruthy();
-      expect(screen.getByText(/内嵌前端：v/)).toBeTruthy();
-    } finally {
-      delete (window as unknown as Record<string, unknown>).__lutragateDesktopVersion;
-    }
   });
 });

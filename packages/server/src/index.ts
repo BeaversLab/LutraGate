@@ -10,12 +10,14 @@ import {
   decryptApiKey,
   handleAdmin,
   importEncryptionKey,
+  InMemoryKeyState,
   GATEWAY_VERSION,
   jsonError,
   QuotaLedger,
 } from "@lutragate/core";
-import type { AdminCredentials } from "@lutragate/core";
+import type { AdminCredentials, Fetcher, KeyCooldownEvent } from "@lutragate/core";
 import { SqliteAdminDb, SqlConfigStore, SqliteLogSink, openDb } from "./db";
+import { createKeyEventResponse, KeyEventBus } from "./events";
 import { loadEnv, type ServerEnv } from "./env";
 import { loadReleaseInfo, type ReleaseInfo } from "./release";
 
@@ -35,6 +37,12 @@ export interface ServerOptions {
    * 服务关闭（本地开发/纯 API 用法，原行为）；生产入口缺省探测镜像内 admin-ui dist。
    */
   assetsDir?: string | null;
+  /** 上游 fetcher 覆盖（冷却推送端到端测试用；缺省原生 fetch）。 */
+  fetcher?: Fetcher;
+  /** 冷却事件总线覆盖（测试观测用）；缺省每 app 新建。 */
+  keyEventBus?: KeyEventBus;
+  /** SSE 心跳间隔 ms（冷却推送）；缺省 25s，须远小于 Bun.serve idleTimeout。 */
+  sseHeartbeatMs?: number;
 }
 
 export function createApp(options: ServerOptions = {}) {
@@ -43,11 +51,47 @@ export function createApp(options: ServerOptions = {}) {
   const db = openDb(options.dbPath ?? env.dbPath);
   const adminDb = new SqliteAdminDb(db);
   const cache = new CachedConfigStore(new SqlConfigStore(adminDb));
-  const logSink = new SqliteLogSink(db);
+  const logSink = new SqliteLogSink(db, { retentionDays: env.logRetentionDays });
   // 配额账本（quota，ADR-0001）：单进程内存计数 + 惰性播种 → Server 形态精确。
   const quota = new QuotaLedger({ db: adminDb });
 
   let cryptoKeyPromise: Promise<CryptoKey> | null = null;
+  // 冷却推送（server 形态专属）：进程内事件总线 + 显式 keyState（此前用网关闭包
+  // 内的隐式默认实例）。进入冷却时 ① 把运行时状态镜像写回 provider_key 两列
+  // （display-only——调度仍以内存 map 为准，写库只为了让管理端 badge/恢复按钮
+  // 可见；只写触发时快照，不做逐失败计数写库）；② 发布 SSE 事件（含失败原因）。
+  const keyEventBus = options.keyEventBus ?? new KeyEventBus();
+  const keyState = new InMemoryKeyState({
+    onCooldown: (keyId, until, detail) => {
+      const failures = detail?.failures ?? 0;
+      const event: KeyCooldownEvent = {
+        type: "key.cooldown",
+        key_id: keyId,
+        cooldown_until: until,
+        failure_count: failures,
+        provider_id: detail?.providerId ?? null,
+        provider_name: detail?.providerName ?? null,
+        key_hint: detail?.keyHint ?? null,
+        kind: detail?.kind ?? null,
+        status: detail?.status ?? null,
+        error: detail?.error ?? null,
+      };
+      void adminDb
+        .run(
+          "UPDATE provider_key SET cooldown_until = ?, failure_count = ? WHERE id = ?",
+          [until, failures, keyId],
+        )
+        .catch((err) => console.error("KEY_COOLDOWN_PERSIST_FAILED", err));
+      keyEventBus.publish(event);
+    },
+  });
+  // 启动回填未过期冷却态（防重启后 DB 展示「冷却中」但内存 map 为空继续路由）。
+  const activeCooldowns = db
+    .prepare("SELECT id, cooldown_until FROM provider_key WHERE cooldown_until > ?")
+    .all(Date.now()) as Array<{ id: string; cooldown_until: number }>;
+  for (const row of activeCooldowns) {
+    keyState.seedCooldown(row.id, row.cooldown_until);
+  }
   const gateway = createGatewayHandler({
     getConfig: () => cache.getActiveConfig(),
     resolveKey: (key) => {
@@ -61,6 +105,8 @@ export function createApp(options: ServerOptions = {}) {
     },
     logSink,
     quota,
+    keyState,
+    fetcher: options.fetcher,
     // 访问控制（access-control 02）：与 admin 面 ALLOWED_IPS 同一语义——
     // TRUST_PROXY=1 时取 XFF 第一跳，否则未知（已设白名单 → 403）。
     clientIp: (request) => clientIpFrom(request, env),
@@ -73,28 +119,36 @@ export function createApp(options: ServerOptions = {}) {
   });
 
   const app = new Hono();
-  // CORS（本地 web 测试实录）：vite dev(:5173) 与网关(:8787) 跨源，管理端 fetch
-  // 无 CORS 头会被浏览器整体拦掉（/admin/me 都到不了）。鉴权是 x-admin-token
-  // 显式头而非 cookie——放行任意 origin 没有 CSRF 面，且服务面只绑 tailnet/回环。
-  app.use(
-    "*",
-    cors({
-      origin: "*",
-      allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-      allowHeaders: ["x-admin-token", "content-type"],
-      maxAge: 86400,
-    }),
-  );
+  // CORS：/admin 与 /admin/* 由 core adminCorsGuard 统一裁决（含 OPTIONS 预检
+  // 403 守卫与同源/localhost/tauri 白名单）；其余路径（/v1/*、/health、/version）
+  // 放行任意 origin。
+  const openCors = cors({
+    origin: "*",
+    allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allowHeaders: ["x-admin-token", "content-type"],
+    maxAge: 86400,
+  });
+  app.use("*", async (c, next) => {
+    const path = new URL(c.req.url).pathname;
+    if (path === "/admin" || path.startsWith("/admin/")) {
+      return next();
+    }
+    return openCors(c, next);
+  });
   // Both forms: Hono's "/admin/*" does not match the bare "/admin" path.
   app.all("/admin", handleAdminRoute);
   app.all("/admin/*", handleAdminRoute);
-  // 发布信息（公开，同 /health 口径——信息非敏感，服务面只绑 tailnet）：标签 +
-  // HEAD 短标识。注入由部署脚本生成 release-info.json 提供（release.ts）。
+  // 发布信息与运行时能力声明（公开，同 /health 口径，ADR-0006）。
   app.get("/version", (c) =>
     c.json({
       tag: releaseInfo.tag,
       commit: releaseInfo.commit,
       gateway_version: GATEWAY_VERSION,
+      runtime: "server",
+      capabilities: {
+        sse: true,
+        local_tz: true,
+      },
     }),
   );
 
@@ -104,6 +158,11 @@ export function createApp(options: ServerOptions = {}) {
       credentials: adminCredentials(c.req.raw),
       encryptionKey: env.encryptionKey,
       invalidate: () => cache.invalidate(),
+      // 冷却推送（server 形态专属；Worker 无此注入 → /admin/events 404）：
+      // GET /admin/events 的 SSE 流 + reset_cooldown 同步清运行时冷却 map。
+      events: (request) =>
+        createKeyEventResponse(keyEventBus, request, { heartbeatMs: options.sseHeartbeatMs }),
+      onCooldownReset: (keyId) => keyState.clearCooldown(keyId),
     });
   }
 
@@ -166,7 +225,15 @@ if (import.meta.main) {
     env.tlsCertPath !== null && env.tlsKeyPath !== null
       ? { cert: readFileSync(env.tlsCertPath, "utf8"), key: readFileSync(env.tlsKeyPath, "utf8") }
       : undefined;
-  Bun.serve({ port: env.port, fetch: app.fetch, tls });
+  // idleTimeout 60s（Bun 默认 10s 会掐断安静的长连接）：SSE 冷却推送靠 25s 心跳
+  // 稳在窗口内；对普通请求仅是空闲回收放宽。全进程统一设置。
+  const server = Bun.serve({ port: env.port, fetch: app.fetch, tls, idleTimeout: 60 });
+  const shutdown = () => {
+    server.stop(true);
+    process.exit(0);
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
   console.log(
     `lutragate server listening on :${env.port}${tls !== undefined ? " (tls)" : ""} (db: ${env.dbPath})` +
       `${assetsDir !== null ? " (web ui: on)" : " (web ui: off — build admin-ui to enable)"}`,

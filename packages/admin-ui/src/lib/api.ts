@@ -5,7 +5,8 @@ import type { Protocol } from "@lutragate/shared";
  */
 
 import { normalizeBaseUrl } from "./envs";
-import type { ManagementCredentials, ProviderUsage } from "@lutragate/core";
+import { parseSseStream } from "./sse";
+import type { KeyCooldownEvent, ManagementCredentials, ProviderUsage } from "@lutragate/core";
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -181,6 +182,20 @@ export class ApiError extends Error {
   }
 }
 
+/** 非 2xx 响应 → ApiError：解析统一错误结构 { error: { code, message } }，非 JSON 保留 HTTP 码。 */
+export async function fail(resp: Response): Promise<ApiError> {
+  let code = "INTERNAL";
+  let message = `HTTP ${resp.status}`;
+  try {
+    const body = (await resp.json()) as { error?: { code?: string; message?: string } };
+    code = body.error?.code ?? code;
+    message = body.error?.message ?? message;
+  } catch {
+    // 非 JSON 错误体 — 保留默认信息
+  }
+  return new ApiError(resp.status, code, message);
+}
+
 /** /admin/logs 行（DB 原样：enabled 之类的列为整数，token 列可空）。 */
 export interface LogRow {
   id: string;
@@ -240,16 +255,7 @@ export class AdminApi {
       },
     });
     if (!resp.ok) {
-      let code = "INTERNAL";
-      let message = `HTTP ${resp.status}`;
-      try {
-        const body = (await resp.json()) as { error?: { code?: string; message?: string } };
-        code = body.error?.code ?? code;
-        message = body.error?.message ?? message;
-      } catch {
-        // 非 JSON 错误体 — 保留默认信息
-      }
-      throw new ApiError(resp.status, code, message);
+      throw await fail(resp);
     }
     return resp.status === 204 ? (undefined as T) : ((await resp.json()) as T);
   }
@@ -425,6 +431,33 @@ export class AdminApi {
     return this.request(`/admin/usage${qs ? `?${qs}` : ""}`);
   }
 
+  // ---- 冷却推送（SSE，server 形态专属；冷却推送 01）------------------------------
+  /**
+   * 订阅 GET /admin/events 的冷却事件流：EventSource 带不了 x-admin-token 头，
+   * 用 fetch 流式读取 + 自行解析。只 yield key.cooldown 帧（坏 JSON 跳过）。
+   * 非 2xx（404/401/403）→ ApiError；200 但非 event-stream（旧服务/静态回退）
+   * → ApiError(501, "EVENTS_UNSUPPORTED")——调用方据此永久停止而非无限重连。
+   */
+  async *subscribeKeyEvents(signal?: AbortSignal): AsyncGenerator<KeyCooldownEvent> {
+    const resp = await this.fetcher(`${this.baseUrl}/admin/events`, {
+      headers: { "x-admin-token": this.adminToken, accept: "text/event-stream" },
+      signal,
+    });
+    if (!resp.ok || resp.body === null) throw await fail(resp);
+    const contentType = resp.headers.get("content-type") ?? "";
+    if (!contentType.includes("text/event-stream")) {
+      throw new ApiError(501, "EVENTS_UNSUPPORTED", `events endpoint is not a stream (content-type: ${contentType})`);
+    }
+    for await (const message of parseSseStream(resp.body, signal)) {
+      if (message.event !== "key.cooldown") continue;
+      try {
+        yield JSON.parse(message.data) as KeyCooldownEvent;
+      } catch {
+        // 坏帧跳过：单条事件损坏不应中断整条订阅。
+      }
+    }
+  }
+
   // ---- 发布信息（公开 /version，同 /health 口径）--------------------------------
   /** 服务器标签版本 + HEAD + 最近提交记录；旧服务器无该端点 → 404 由调用方回落。 */
   getVersion(): Promise<ServerRelease> {
@@ -432,9 +465,14 @@ export class AdminApi {
   }
 }
 
-/** /version 响应（packages/server/src/release.ts 注入，部署脚本生成）。 */
+/** /version 响应（packages/server & packages/worker 统一契约，ADR-0006）。 */
 export interface ServerRelease {
   tag: string | null;
   commit: string | null;
   gateway_version?: string;
+  runtime?: "server" | "worker";
+  capabilities?: {
+    sse: boolean;
+    local_tz: boolean;
+  };
 }

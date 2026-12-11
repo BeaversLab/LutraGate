@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { AdminApi, type KeyRow, type ProviderRow } from "../lib/api";
+import { KEY_COOLDOWN_EVENT } from "../lib/server-events";
 import { KeysPanel } from "./KeysPanel";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -411,5 +412,100 @@ describe("KeysPanel usage + management credentials (provider-usage 04)", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "清除凭证" }));
     await waitFor(() => expect(bodies).toHaveLength(1));
     expect(bodies[0]).toEqual({ management_credentials: null });
+  });
+});
+
+// ---- 冷却推送（冷却推送 01）：SSE 事件 → 刷新 + toast -----------------------------
+
+describe("KeysPanel cooldown push (冷却推送 01)", () => {
+  const baseEvent = {
+    type: "key.cooldown" as const,
+    key_id: "k1",
+    cooldown_until: Date.now() + 60_000,
+    failure_count: 3,
+    provider_id: "p1",
+    provider_name: "deepseek",
+    key_hint: "9876",
+    kind: "http" as const,
+    status: 502,
+    error: "deepseek HTTP 502",
+  };
+
+  function coolingApi(cooling: () => boolean) {
+    return new AdminApi({
+      baseUrl: "http://gw.test", adminToken: "t",
+      fetcher: async (url) => {
+        const rows = cooling() ? [{ ...key, cooldown_until: Date.now() + 60_000, failure_count: 3 }] : [key];
+        return jsonResponse(url.includes("/admin/keys") ? rows : [provider]);
+      },
+    });
+  }
+
+  it("refreshes the list and toasts the timeout reason when a cooldown event arrives", async () => {
+    let cooling = false;
+    render(<KeysPanel api={coolingApi(() => cooling)} />);
+    await screen.findByText("****9876");
+    expect(screen.queryByText("冷却中")).toBeNull();
+
+    cooling = true;
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(KEY_COOLDOWN_EVENT, {
+        detail: { ...baseEvent, kind: "timeout", status: null, error: "deepseek timed out after 30ms" },
+      }));
+    });
+    // 刷新后卡片出现冷却 badge + 失败计数 + 恢复按钮。
+    await waitFor(() => expect(screen.getByText("冷却中")).toBeTruthy());
+    expect(screen.getByRole("button", { name: "恢复冷却" })).toBeTruthy();
+    expect(screen.getByText("失败 3 次")).toBeTruthy();
+    // toast 原因文案（timeout → i18n）+ provider / hint。
+    const toast = await screen.findByRole("status");
+    expect(toast.textContent).toContain("进入冷却");
+    expect(toast.textContent).toContain("deepseek");
+    expect(toast.textContent).toContain("9876");
+    expect(toast.textContent).toContain("上游请求超时");
+  });
+
+  it("maps http reasons with the status code and network reasons via i18n", async () => {
+    render(<KeysPanel api={coolingApi(() => true)} />);
+    await screen.findByText("****9876");
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(KEY_COOLDOWN_EVENT, { detail: baseEvent }));
+    });
+    await waitFor(() => expect(screen.getByRole("status")!.textContent).toContain("上游 HTTP 502"));
+
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(KEY_COOLDOWN_EVENT, {
+        detail: { ...baseEvent, kind: "network", status: null, error: "deepseek network error: fetch failed" },
+      }));
+    });
+    await waitFor(() => expect(screen.getByRole("status")!.textContent).toContain("网络错误"));
+
+    // 未知 kind：兜底服务端 error 原文。
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(KEY_COOLDOWN_EVENT, {
+        detail: { ...baseEvent, kind: null, status: null, error: "weird upstream failure" },
+      }));
+    });
+    await waitFor(() => expect(screen.getByRole("status")!.textContent).toContain("weird upstream failure"));
+  });
+
+  it("badge and button disappear once cooldown_until passes (1s snapshot tick)", async () => {
+    // 1.2s 窗口：badge 先出现，到期后由 tick 自动消失（DB 列陈旧不阻塞 UI）。
+    const cooling = () => true;
+    render(
+      <KeysPanel
+        api={new AdminApi({
+          baseUrl: "http://gw.test", adminToken: "t",
+          fetcher: async (url) => {
+            const rows = [{ ...key, cooldown_until: Date.now() + 1_200, failure_count: 1 }];
+            return jsonResponse(url.includes("/admin/keys") ? rows : [provider]);
+          },
+        })}
+      />,
+    );
+    expect(await screen.findByText("冷却中")).toBeTruthy();
+    await waitFor(() => expect(screen.queryByText("冷却中")).toBeNull(), { timeout: 3_000 });
+    expect(screen.queryByRole("button", { name: "恢复冷却" })).toBeNull();
   });
 });

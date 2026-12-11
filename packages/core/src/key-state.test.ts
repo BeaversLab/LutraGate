@@ -60,6 +60,44 @@ describe("InMemoryKeyState", () => {
     expect(state.recordFailure("k1", NOW)).toBe(true);
     expect(state.cooldowns.get("k1")).toBe(NOW + 5_000);
   });
+
+  it("passes the failure detail into onCooldown on trigger", () => {
+    const seen: Array<{ keyId: string; until: number; detail?: { failures: number; kind?: string; error?: string } }> = [];
+    const state = new InMemoryKeyState({
+      threshold: 2,
+      onCooldown: (keyId, until, detail) => seen.push({ keyId, until, detail }),
+    });
+    state.recordFailure("k1", NOW);
+    expect(seen).toHaveLength(0);
+    state.recordFailure("k1", NOW, undefined, { providerName: "智谱 AI", keyHint: "-001", kind: "http", status: 502, error: "智谱 AI HTTP 502" });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.keyId).toBe("k1");
+    expect(seen[0]!.until).toBe(NOW + 60_000);
+    expect(seen[0]!.detail).toEqual({ providerName: "智谱 AI", keyHint: "-001", kind: "http", status: 502, error: "智谱 AI HTTP 502", failures: 2 });
+  });
+
+  it("keeps two-argument onCooldown callbacks working (detail optional)", () => {
+    const events: Array<[string, number]> = [];
+    const state = new InMemoryKeyState({ threshold: 1, onCooldown: (keyId, until) => events.push([keyId, until]) });
+    state.recordFailure("k1", NOW, undefined, { kind: "timeout", error: "x" });
+    expect(events).toEqual([["k1", NOW + 60_000]]);
+  });
+
+  it("clearCooldown drops an active cooldown and resets the in-flight failure window", () => {
+    const state = new InMemoryKeyState(); // threshold 3
+    state.recordFailure("k1", NOW);
+    state.recordFailure("k1", NOW);
+    expect(state.recordFailure("k1", NOW)).toBe(true);
+    expect(state.cooldowns.has("k1")).toBe(true);
+    state.clearCooldown("k1");
+    expect(state.cooldowns.has("k1")).toBe(false);
+    // 计数窗口重置：clear 后下一次失败重新从 1 计。
+    expect(state.recordFailure("k1", NOW + 1_000)).toBe(false);
+    expect(state.recordFailure("k1", NOW + 2_000)).toBe(false);
+    expect(state.recordFailure("k1", NOW + 3_000)).toBe(true);
+    // 幂等：不存在也无害。
+    state.clearCooldown("no-such-key");
+  });
 });
 
 // ---- Provider 冷却覆盖（access-control 02）----------------------------------------

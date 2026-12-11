@@ -1,6 +1,7 @@
 export * from "./ports";
 export * from "./select-channel";
 export * from "./key-state";
+export * from "./key-events";
 export * from "./execute-with-retry";
 export * from "./cidr";
 // Runtime-agnostic web layer (web-standard Request/Response/crypto only),

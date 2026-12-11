@@ -5,6 +5,7 @@ import type { AdminApi, KeyRow, ProviderRow } from "../lib/api";
 import { parseLimitInput } from "../lib/quota";
 import { toErrorMessage } from "../lib/error";
 import { formatDateTime } from "../lib/format";
+import { KEY_COOLDOWN_EVENT } from "../lib/server-events";
 import { useProviderModelCandidates } from "../hooks/useProviderModelCandidates";
 import { CUSTOM_PROVIDER_TYPE, PRESET_PROVIDERS, PROTOCOLS, findPresetProvider, presetCategory, selectablePresets, type PresetCategory, type PresetProvider } from "@lutragate/shared";
 
@@ -107,6 +108,14 @@ export function ProvidersPanel({ api }: { api: AdminApi }) {
 
   useEffect(() => {
     void refresh();
+  }, [refresh]);
+
+  // 冷却推送（冷却推送 01）：收到冷却事件只刷新（健康度 badge 更新）；toast 由
+  // KeysPanel 独提示，避免双面板重复。
+  useEffect(() => {
+    const onCooldown = () => void refresh();
+    window.addEventListener(KEY_COOLDOWN_EVENT, onCooldown);
+    return () => window.removeEventListener(KEY_COOLDOWN_EVENT, onCooldown);
   }, [refresh]);
 
   const toggleEnabled = async (provider: ProviderRow) => {

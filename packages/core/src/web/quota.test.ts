@@ -215,4 +215,16 @@ describe("QuotaLedger concurrency slots", () => {
     expect(led.tryAcquireConcurrency("ak-1", 0)).toBe(true);
     expect(led.tryAcquireConcurrency("ak-1", 0)).toBe(true);
   });
+
+  it("prunes stale day windows when the day advances", () => {
+    const db = new FakeAdminDb();
+    let t = T0;
+    const led = ledger(db, () => t);
+    led.add(AK, { requests: 1, tokens: 100 });
+    expect((led as unknown as { entries: Map<string, unknown> }).entries.size).toBe(1);
+    // Advance by 2 days → previous day's entry must be pruned.
+    t = T0 + 2 * 86_400_000;
+    led.add(PK, { requests: 1, tokens: 50 });
+    expect((led as unknown as { entries: Map<string, unknown> }).entries.size).toBe(1);
+  });
 });

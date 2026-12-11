@@ -1,8 +1,6 @@
-import "fake-indexeddb/auto";
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { AdminApi, type AccessKeyRow, type Identity, type LogRow, type ProviderRow } from "../lib/api";
-import { LogDb } from "../lib/logdb";
 import { RawLogPanel } from "./RawLogPanel";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -49,12 +47,10 @@ async function renderPanel(rows: LogRow[], props: { selfOnly?: boolean; identity
       return jsonResponse([provider]);
     },
   });
-  const db = new LogDb(`rawlog-${Math.random().toString(36).slice(2)}`);
-  await db.open();
   const utils = render(
-    <RawLogPanel api={api} db={db} identity={props.identity ?? USER_IDENTITY} selfOnly={props.selfOnly} />,
+    <RawLogPanel api={api} identity={props.identity ?? USER_IDENTITY} selfOnly={props.selfOnly} />,
   );
-  return { ...utils, db };
+  return utils;
 }
 
 function rowIds(): string[] {
@@ -68,7 +64,7 @@ describe("RawLogPanel", () => {
     const now = Date.now();
     // 55 行（页大小 50）→ 2 页；id 编码时间序以便断言倒序。
     const rows = Array.from({ length: 55 }, (_, i) => log(`r${String(i).padStart(2, "0")}`, now - i * 1000));
-    const { db } = await renderPanel(rows);
+    await renderPanel(rows);
 
     // 第一页 = 最新 50 行、时间倒序（r00 = 最新在顶）。
     await waitFor(() => {
@@ -87,7 +83,6 @@ describe("RawLogPanel", () => {
     expect(rowIds()[0]).toBe("r50");
     expect(screen.getByText(/第 2 \/ 2 页/)).toBeTruthy();
     expect(screen.getByRole("button", { name: "下一页" }).hasAttribute("disabled")).toBe(true);
-    await db.delete();
   });
 
   it("filters by key and status code (desktop 05)", async () => {
@@ -97,7 +92,7 @@ describe("RawLogPanel", () => {
       log("b", now - 2 * HOUR, { access_key_id: "k2", status: 502, error_type: "UPSTREAM_ERROR" }),
       log("c", now - 3 * HOUR, { access_key_id: null, status: 200 }),
     ];
-    const { db } = await renderPanel(rows);
+    await renderPanel(rows);
     await waitFor(() => {
       expect(rowIds()).toHaveLength(3);
     });
@@ -123,7 +118,6 @@ describe("RawLogPanel", () => {
     await waitFor(() => {
       expect(rowIds()).toEqual(["a", "c"]);
     });
-    await db.delete();
   });
 
   it("failed-only toggle + status badges + request-id truncation + reset filters", async () => {
@@ -133,7 +127,7 @@ describe("RawLogPanel", () => {
       log("b", now - 2 * HOUR, { status: 502, error_type: "UPSTREAM_ERROR", request_id: "req_0123456789abcdefghijklmnopqrst" }),
       log("c", now - 3 * HOUR, { status: 404, error_type: "NO_MAPPING" }),
     ];
-    const { db } = await renderPanel(rows);
+    await renderPanel(rows);
     await waitFor(() => {
       expect(rowIds()).toHaveLength(3);
     });
@@ -169,7 +163,6 @@ describe("RawLogPanel", () => {
     });
     expect((screen.getByLabelText("状态码") as HTMLSelectElement).value).toBe("");
     expect(screen.queryByRole("button", { name: "重置筛选" })).toBeNull();
-    await db.delete();
   });
 
   it("expands a failed row inline to show error type and message; success rows are not expandable", async () => {
@@ -181,7 +174,7 @@ describe("RawLogPanel", () => {
         error_message: "all 3 attempts failed; last error: 智谱 HTTP 500",
       }),
     ];
-    const { db } = await renderPanel(rows);
+    await renderPanel(rows);
     await waitFor(() => {
       expect(rowIds()).toHaveLength(2);
     });
@@ -202,7 +195,6 @@ describe("RawLogPanel", () => {
     await waitFor(() => {
       expect(screen.queryByTestId("log-expand")).toBeNull();
     });
-    await db.delete();
   });
 
   it("shows a placeholder when an old row has no error_message, and copies the full request id inline", async () => {
@@ -214,7 +206,7 @@ describe("RawLogPanel", () => {
         request_id: "req_0123456789abcdefghijklmnopqrst",
       }),
     ];
-    const { db } = await renderPanel(rows);
+    await renderPanel(rows);
     await waitFor(() => {
       expect(rowIds()).toHaveLength(2);
     });
@@ -233,7 +225,6 @@ describe("RawLogPanel", () => {
     await waitFor(() => {
       expect(screen.getByText("已复制")).toBeTruthy();
     });
-    await db.delete();
   });
 
   it("self view shows only the identity's rows; admin view shows all users with a user filter", async () => {
@@ -250,7 +241,6 @@ describe("RawLogPanel", () => {
     });
     expect(screen.queryByLabelText("用户")).toBeNull(); // 我的入口无用户筛选
     mine.unmount();
-    await mine.db.delete();
 
     // 管理入口：全量；用户筛选可圈定他人。
     const admin = await renderPanel(rows);
@@ -261,13 +251,12 @@ describe("RawLogPanel", () => {
     await waitFor(() => {
       expect(rowIds()).toEqual(["other"]);
     });
-    await admin.db.delete();
   });
 
   it("exports the currently filtered rows as CSV via a Blob download (same criteria as the panel)", async () => {
     const now = Date.now();
     const rows = [log("a", now - HOUR, {}), log("b", now - 2 * HOUR, { status: 500 })];
-    const { db } = await renderPanel(rows);
+    await renderPanel(rows);
     await waitFor(() => {
       expect(rowIds()).toHaveLength(2);
     });
@@ -294,15 +283,13 @@ describe("RawLogPanel", () => {
     expect(csv).toContain("req-b"); // 命中行
     expect(csv).not.toContain("req-a"); // 被筛掉的行不导出
     expect(csv.split("\n")[0]).toContain("request_id"); // 全列表头（04 同一生成器）
-    await db.delete();
   });
 
   it("renders an empty state without crashing when the mirror is empty", async () => {
-    const { db } = await renderPanel([]);
+    await renderPanel([]);
     await waitFor(() => {
       expect(screen.getByText(/还没有日志/)).toBeTruthy();
     });
     expect(screen.getByText(/第 1 \/ 1 页/)).toBeTruthy();
-    await db.delete();
   });
 });

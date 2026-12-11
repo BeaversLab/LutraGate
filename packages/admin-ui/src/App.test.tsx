@@ -1,9 +1,7 @@
-import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App } from "./App";
-import { contractRow } from "./lib/logstore.contract";
-import { LogDb } from "./lib/logdb";
+import type { LogRow } from "./lib/api";
 import { ENV_STATE_KEY, envTokenKey, loadEnvState, loadEnvToken, saveEnvState, saveEnvToken } from "./lib/envs";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -65,30 +63,31 @@ async function submitDraft(url: string, token: string, name: string | null = nul
   fireEvent.click(screen.getByRole("button", { name: submit }));
 }
 
-/** 可区分日志行（近 7 天窗口内）：复用契约工厂，id/provider/model 标环境。 */
-function logRow(id: string, providerId: string, ts: number) {
-  return contractRow(ts, {
+/** 可区分日志行（近 7 天窗口内）：id/provider/model 标环境。 */
+function logRow(id: string, providerId: string, ts: number): LogRow {
+  return {
     id,
     request_id: `req-${id}`,
-    provider_id: providerId,
+    ts,
     client_model: `${providerId}-model`,
-  });
+    upstream_model: null,
+    provider_id: providerId,
+    key_id: null,
+    prompt_tokens: 10,
+    completion_tokens: 5,
+    cached_tokens: null,
+    latency_ms: 50,
+    status: 200,
+    error_type: null,
+    error_message: null,
+    user_id: "u1",
+    access_key_id: "k1",
+  };
 }
 
 /** 仪表盘统计卡取值（stat-label 的下一个兄弟即 stat-value）。 */
 function statValue(label: string): string | null {
   return screen.getByText(label).nextElementSibling?.textContent ?? null;
-}
-
-/** 删除契约（multi-env 04）：本地库数据不可恢复。正常路径 = 库整个消失；
- * 已知竞态下（删除瞬间在途操作触发 Dexie 自动重开）可能复活一个空 schema
- * 孤儿库——multi-env 04 拍板可接受（数据已清、读取为空）。两种都算已清。 */
-async function dbGoneOrEmpty(envId: string): Promise<boolean> {
-  const name = `lutragate-${envId}`;
-  const names = (await indexedDB.databases()).map((d) => d.name);
-  if (!names.includes(name)) return true;
-  const store = new LogDb(name);
-  return (await store.listLogs()).length === 0 && (await store.maxTs()) === 0;
 }
 
 describe("App", () => {
@@ -398,22 +397,14 @@ describe("App", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    // 环境 A「家里」：同步 2 条进家里的库。
+    // 环境 A「家里」：直连服务端拉取 2 条。
     seedStandaloneHomeEnvironment(HOME);
     render(<App />);
     await waitFor(() => {
       expect(statValue("请求量")).toBe("2");
     });
-    expect(screen.getByRole("button", { name: /同步说明：新增 2 条/ })).toBeTruthy();
-    // 同步落库后页脚出现最近同步时间（SyncFooter 监听 LOG_SYNC_EVENT 刷新，放宽超时防事件时序偶发）。
-    await waitFor(
-      () => {
-        expect(screen.getByText(/本地日志同步于/)).toBeTruthy();
-      },
-      { timeout: 4000 },
-    );
 
-    // 新建环境 B「公司」（创建即切换）：公司库从零同步 3 条，家里的 2 条不串进来。
+    // 新建环境 B「公司」（创建即切换）：直接拉取公司网关 3 条，家里的 2 条不串进来。
     openSettings();
     fireEvent.click(screen.getByRole("button", { name: "+ 新建环境" }));
     await submitDraft(WORK, "lgm_work", "公司", "创建");
@@ -421,14 +412,10 @@ describe("App", () => {
       expect(statValue("请求量")).toBe("3");
     });
 
-    // 切回家里：库还是那份（数据冻结后原样续在），公司日志不串入。
+    // 切回家里：直接读家里网关 2 条，公司日志不串入。
     switchEnv("家里");
     await waitFor(() => {
       expect(statValue("请求量")).toBe("2");
-    });
-    // 续传：从家里库的 maxTs 起拉，全部重复 → 新增 0（游标在各自库的 meta 里）。
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: /同步说明：新增 0 条/ })).toBeTruthy();
     });
 
     vi.unstubAllGlobals();
@@ -477,15 +464,14 @@ describe("App", () => {
       expect(statValue("请求量")).toBe("1");
     });
 
-    // 放行家里的在途响应：写入只能落进家里的库（spec：完成或作废，不串库）。
+    // 放行家里的在途响应：已切走的环境请求被丢弃，公司视图不受影响。
     releaseHomeLogs!();
-    // 公司视图不受影响（无 home 行串入）。
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: /同步说明：新增 1 条/ })).toBeTruthy();
+      expect(statValue("请求量")).toBe("1");
     });
-    expect(statValue("请求量")).toBe("1");
+    expect(document.querySelector(".io-recent")?.textContent).not.toContain("home-provider-model");
 
-    // 切回家里：在途同步的行已冻结进家里的库，原样可见。
+    // 切回家里：直连家里网关，展示家里的行。
     switchEnv("家里");
     await waitFor(() => {
       expect(statValue("请求量")).toBe("1");
@@ -567,17 +553,6 @@ describe("App", () => {
       expect(tokens[workId]).toBeUndefined();
       expect(tokens[homeId]).toBe("lgm_home");
     });
-    await waitFor(
-      async () => {
-        // 公司清空/消失（复活空库=已清口径）；家里的库原样保留。
-        expect(await dbGoneOrEmpty(workId)).toBe(true);
-        const names = (await indexedDB.databases()).map((d) => d.name);
-        expect(names).toContain(`lutragate-${homeId}`);
-      },
-      // Dexie 删库需等旧连接 versionchange 关闭握手；全量跑时机器负载会拖慢握手，
-      // 放宽默认 1s 防偶发（HEAD 既有 flake 的已知缓解）。
-      { timeout: 5000 },
-    );
 
     // 取消确认 = 不删任何东西（删除后环境回落，页面已重置 → 重新进环境设置页）。
     openSettings();
@@ -614,14 +589,10 @@ describe("App", () => {
       environments: [],
       activeEnvId: null,
     });
-    await waitFor(
-      async () => {
-        // 本地库也清（口径同上：不复存在，或竞态复活的空孤儿库）。
-        expect(await dbGoneOrEmpty(envId)).toBe(true);
-      },
-      // Dexie 删库握手同上，放宽防偶发。
-      { timeout: 5000 },
-    );
+    await waitFor(() => {
+      const tokens = JSON.parse(window.localStorage.getItem("lutragate.env-tokens") ?? "{}") as Record<string, string>;
+      expect(tokens[envId]).toBeUndefined();
+    });
 
     vi.unstubAllGlobals();
   });
@@ -655,4 +626,3 @@ describe("App", () => {
     vi.unstubAllGlobals();
   });
 });
-

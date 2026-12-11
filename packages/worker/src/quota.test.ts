@@ -16,19 +16,7 @@ import {
 } from "@lutragate/core";
 import { D1AdminDb } from "./d1";
 import { createHandler, type HandlerDeps } from "./index";
-import migrationSql from "../migrations/0001_init.sql?raw";
-import migration2Sql from "../migrations/0002_provider_type.sql?raw";
-import migration3Sql from "../migrations/0003_provider_endpoints.sql?raw";
-import migration4Sql from "../migrations/0004_users_management_tokens.sql?raw";
-import migration5Sql from "../migrations/0005_access_keys_grants.sql?raw";
-import migration6Sql from "../migrations/0006_request_log_attribution.sql?raw";
-import migration7Sql from "../migrations/0007_quota_limits.sql?raw";
-import migration8Sql from "../migrations/0008_access_control.sql?raw";
-import migration9Sql from "../migrations/0009_management_credentials.sql?raw";
-import migration10Sql from "../migrations/0010_credentials_to_key.sql?raw";
-import migration11Sql from "../migrations/0011_log_key_index.sql?raw";
-import migration12Sql from "../migrations/0012_log_error_message.sql?raw";
-import migration13Sql from "../migrations/0013_log_cached_tokens.sql?raw";
+import { ALL_MIGRATIONS } from "./test-migrations";
 
 // 网关准入（quota 02）：三级限额 + 并发上限在完整 handler + D1 上的行为。
 // 口径：请求数受理即计（含失败路径）；token 软墙（准入按已累计量判断，
@@ -164,7 +152,7 @@ async function logCount(): Promise<number> {
 }
 
 beforeAll(async () => {
-  const statements = [migrationSql, migration2Sql, migration3Sql, migration4Sql, migration5Sql, migration6Sql, migration7Sql, migration8Sql, migration9Sql, migration10Sql, migration11Sql, migration12Sql, migration13Sql].join(";").split(";").map((s) => s.trim()).filter(Boolean);
+  const statements = ALL_MIGRATIONS.join(";").split(";").map((s) => s.trim()).filter(Boolean);
   await db().batch(statements.map((s) => db().prepare(s)));
 });
 

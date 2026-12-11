@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import type { AdminDb, LogSink, ConfigStore } from "@lutragate/core";
 import { SqlConfigStore, REQUEST_LOG_INSERT_SQL, REQUEST_LOG_RETENTION_SQL, requestLogParams } from "@lutragate/core";
 import type { RequestLogEntry } from "@lutragate/shared";
-import { DDL, migrate } from "./schema";
+import { migrate } from "./schema";
 
 /**
  * bun:sqlite implementations of the core ports (ticket 09): opens (and
@@ -12,11 +12,10 @@ import { DDL, migrate } from "./schema";
 
 export function openDb(path = "lutragate.db"): Database {
   const db = new Database(path, { create: true });
+  db.exec("PRAGMA journal_mode = WAL");
+  db.exec("PRAGMA busy_timeout = 5000");
   db.exec("PRAGMA foreign_keys = ON");
-  db.exec(DDL); // single source of DDL; IF NOT EXISTS makes it idempotent
-  // migrate 依赖 DDL 先建好新表（如 provider_endpoint 接收 base_url 搬迁），
-  // 且引用新列的索引在其内部于补列之后创建。
-  migrate(db); // best-effort column upgrades for pre-existing databases
+  migrate(db); // single source of truth: packages/core/migrations/*.sql (ADR-0006)
   return db;
 }
 
@@ -32,6 +31,15 @@ export class SqliteAdminDb implements AdminDb {
     const info = this.db.prepare(sql).run(...(params as import("bun:sqlite").SQLQueryBindings[]));
     return { changes: info.changes };
   }
+
+  async batch(statements: ReadonlyArray<{ sql: string; params: unknown[] }>): Promise<void> {
+    const tx = this.db.transaction(() => {
+      for (const stmt of statements) {
+        this.db.prepare(stmt.sql).run(...(stmt.params as import("bun:sqlite").SQLQueryBindings[]));
+      }
+    });
+    tx();
+  }
 }
 
 export { SqlConfigStore };
@@ -40,6 +48,7 @@ export { SqlConfigStore };
 export type { ConfigStore };
 
 export const LOG_RETENTION_DAYS = 14;
+export const LOG_RETENTION_INTERVAL_MS = 10 * 60_000;
 const DAY_MS = 86_400_000;
 
 /**
@@ -49,23 +58,34 @@ const DAY_MS = 86_400_000;
  * (or track via waitUntil) always observe the completed write. (Bun's
  * queueMicrotask defers to the next event-loop tick, which made the write
  * unobservable to awaiters — hence synchronous, not microtask-deferred.)
- * Retention cleanup rides along best-effort (spec §3.3).
+ * Retention cleanup is throttled (ADR-0006); retentionDays === 0 keeps forever.
  */
 export class SqliteLogSink implements LogSink {
+  private lastPrunedAt = 0;
+
   constructor(
     private readonly db: Database,
-    private readonly options: { now?: () => number } = {},
+    private readonly options: {
+      now?: () => number;
+      retentionDays?: number;
+      retentionIntervalMs?: number;
+    } = {},
   ) {}
 
   write(entry: RequestLogEntry): Promise<void> {
     try {
-      const now = this.options.now ?? Date.now;
+      const now = (this.options.now ?? Date.now)();
       this.db.prepare(REQUEST_LOG_INSERT_SQL).run(
         ...(requestLogParams(entry) as import("bun:sqlite").SQLQueryBindings[]),
       );
-      this.db
-        .prepare(REQUEST_LOG_RETENTION_SQL)
-        .run(now() - LOG_RETENTION_DAYS * DAY_MS);
+      const retentionDays = this.options.retentionDays ?? LOG_RETENTION_DAYS;
+      const intervalMs = this.options.retentionIntervalMs ?? LOG_RETENTION_INTERVAL_MS;
+      if (retentionDays > 0 && (this.lastPrunedAt === 0 || now - this.lastPrunedAt >= intervalMs)) {
+        this.lastPrunedAt = now;
+        this.db
+          .prepare(REQUEST_LOG_RETENTION_SQL)
+          .run(now - retentionDays * DAY_MS);
+      }
     } catch (err) {
       console.warn("request log write failed silently:", err);
     }

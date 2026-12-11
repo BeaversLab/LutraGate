@@ -2,6 +2,7 @@ import { ERROR_CODES, errorBody } from "@lutragate/shared";
 import type { GatewayConfig, Provider } from "@lutragate/shared";
 import type { Clock, Fetcher, Rng } from "./ports";
 import type { CooldownOverride, KeyState } from "./key-state";
+import type { FailureContext, FailureKind } from "./key-events";
 import { selectChannel, type SelectedChannel } from "./select-channel";
 
 /**
@@ -68,10 +69,11 @@ export async function executeWithRetry(args: ExecuteWithRetryArgs): Promise<Resp
       // the TimeoutMarker wins the race; classify both as timeouts.
       if (err instanceof TimeoutMarker || (err instanceof Error && err.name === "AbortError")) {
         lastError = `${providerLabel} timed out after ${timeoutMs}ms`;
+        keyState.recordFailure(channel.key.id, effClock.now(), cooldownOverride(channel.provider), failureContext(channel, "timeout", lastError));
       } else {
         lastError = `${providerLabel} network error: ${err instanceof Error ? err.message : String(err)}`;
+        keyState.recordFailure(channel.key.id, effClock.now(), cooldownOverride(channel.provider), failureContext(channel, "network", lastError));
       }
-      keyState.recordFailure(channel.key.id, effClock.now(), cooldownOverride(channel.provider));
       continue;
     }
 
@@ -82,7 +84,7 @@ export async function executeWithRetry(args: ExecuteWithRetryArgs): Promise<Resp
     const status = response.status;
     if (status === 429 || status >= 500) {
       lastError = `${providerLabel} HTTP ${status}`;
-      keyState.recordFailure(channel.key.id, effClock.now(), cooldownOverride(channel.provider));
+      keyState.recordFailure(channel.key.id, effClock.now(), cooldownOverride(channel.provider), failureContext(channel, "http", lastError, status));
       continue;
     }
 
@@ -109,6 +111,18 @@ function cooldownOverride(provider: Provider): CooldownOverride | undefined {
 
 /** Internal marker distinguishing timeouts from other fetch errors. */
 class TimeoutMarker extends Error {}
+
+/** 失败现场上下文（冷却事件通知用）：provider/key 身份 + 分类与原因摘要。 */
+function failureContext(channel: SelectedChannel, kind: FailureKind, error: string, status?: number): FailureContext {
+  return {
+    providerId: channel.provider.id,
+    providerName: channel.provider.name,
+    keyHint: channel.key.key_hint,
+    kind,
+    status,
+    error,
+  };
+}
 
 const systemClock: Clock = { now: () => Date.now() };
 

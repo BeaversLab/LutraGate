@@ -1,9 +1,4 @@
-/** 多环境设置（multi-env 01，spec v1.4）：具名环境列表 + 活跃环境。
- * Web = localStorage；桌面 = 环境列表落 localStorage、每环境 lgm_ 走 SecretStore 分槽
- * （槽名 `management-token:<envId>`，Rust 壳 key 参数化零改动）。
- * 旧单份 settings 与旧单槽 Keychain 条目弃用——不读不写、不做存量迁移（spec 拍板）。 */
-
-import type { SecretStore } from "./secrets";
+/** 多环境设置（multi-env 01，ADR-0006）：具名环境列表 + 活跃环境，纯 Web localStorage 存储。 */
 
 export interface EnvRecord {
   /** 创建时随机生成的稳定身份，永不派生自 URL；凭证槽/本地库/设置引用的唯一键。 */
@@ -141,99 +136,6 @@ export function saveEnvToken(storage: StorageLike, envId: string, token: string)
   if (token === "") delete map[envId];
   else map[envId] = token;
   saveTokenMap(storage, map);
-}
-
-export interface SecureEnvTokenState {
-  token: string;
-  degraded: boolean;
-  /** 安全存储读取失败的错误信息；null = 读取正常（含「无条目」）。 */
-  readError: string | null;
-}
-
-/**
- * 桌面路径加载：lgm_ 先取 SecretStore 分槽；安全存储不可用 → 明文降级读取 + degraded 警告
- * （语义与旧 settings 缝逐环境平移）。安全副本在位或首写成功时清掉明文残留（不留双份秘密）。
- */
-export async function loadEnvTokenSecure(
-  secret: SecretStore,
-  storage: StorageLike,
-  envId: string,
-): Promise<SecureEnvTokenState> {
-  const plaintext = loadEnvToken(storage, envId);
-  const finish = (
-    token: string,
-    degraded: boolean,
-    readError: string | null = null,
-  ): SecureEnvTokenState => ({ token, degraded, readError });
-  let secureToken: string | null = null;
-  try {
-    secureToken = await secret.get(envTokenKey(envId));
-  } catch (err) {
-    // 读取失败不得静默：带回错误信息，由设置页显式提示（token 仍按明文副本降级）。
-    const readError = err instanceof Error ? err.message : String(err);
-    return finish(plaintext, plaintext !== "", readError);
-  }
-  if (secureToken !== null && secureToken !== "") {
-    if (plaintext !== "") saveEnvToken(storage, envId, "");
-    return finish(secureToken, false);
-  }
-  if (plaintext === "") return finish("", false);
-  // 安全存储为空但明文分槽在位（降级副本）→ 首写 Keychain 并清明文。
-  try {
-    await secret.set(envTokenKey(envId), plaintext);
-    saveEnvToken(storage, envId, "");
-    return finish(plaintext, false);
-  } catch {
-    return finish(plaintext, true);
-  }
-}
-
-/**
- * 桌面路径保存：lgm_ 写 SecretStore 分槽。Keychain 写入失败 → 明文降级 + degraded=true
- * （设置栏常驻警告）；写入成功 → localStorage 不留任何 lgm_ 明文。
- */
-export async function saveEnvTokenSecure(
-  secret: SecretStore,
-  storage: StorageLike,
-  envId: string,
-  token: string,
-): Promise<{ degraded: boolean }> {
-  if (token === "") {
-    // 清空（登出）：两边都清；安全存储没有可删条目不算失败。
-    try {
-      await secret.delete(envTokenKey(envId));
-    } catch {
-      /* 本地已无秘密，无需降级警告 */
-    }
-    saveEnvToken(storage, envId, "");
-    return { degraded: false };
-  }
-  try {
-    await secret.set(envTokenKey(envId), token);
-    saveEnvToken(storage, envId, "");
-    return { degraded: false };
-  } catch {
-    saveEnvToken(storage, envId, token);
-    return { degraded: true };
-  }
-}
-
-/**
- * 删除环境的凭证分槽（multi-env 04，spec「删除环境」）：Keychain 条目与可能的明文降级
- * 副本一并清除，不留孤儿秘密。secret = null（Web）时只清明文分槽。
- */
-export async function deleteEnvTokenEverywhere(
-  secret: SecretStore | null,
-  storage: StorageLike,
-  envId: string,
-): Promise<void> {
-  saveEnvToken(storage, envId, "");
-  if (secret === null) return;
-  try {
-    await secret.delete(envTokenKey(envId));
-  } catch {
-    /* Keychain 删除失败但本地分槽已清；环境本身已被移除，不阻塞删除流程 */
-  }
 }
 
 /** 规范化网关地址：去首尾空白与尾部斜杠。 */

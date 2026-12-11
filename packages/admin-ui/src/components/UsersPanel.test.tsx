@@ -1,4 +1,3 @@
-import "fake-indexeddb/auto";
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { AdminApi, type AccessKeyRow, type KeyRow, type ProviderRow, type UserRow } from "../lib/api";

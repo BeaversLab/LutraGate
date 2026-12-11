@@ -1,4 +1,4 @@
-import type { ConfigStore } from "@lutragate/core";
+import type { ConfigStore } from "../ports";
 import type { GatewayConfig } from "@lutragate/shared";
 
 /**

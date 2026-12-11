@@ -246,4 +246,38 @@ describe("worker handler: failover", () => {
     expect(resp.status).toBe(503);
     await expect(resp.json()).resolves.toMatchObject({ error: { code: "NO_CHANNEL" } });
   });
+
+  it("persists default InMemoryKeyState cooldown across requests within the same handler isolate (ADR-0006)", async () => {
+    let calls = 0;
+    // Intentionally omit keyState so createHandler uses its per-isolate singleton.
+    const handler = createHandler({
+      ...baseDeps,
+      config: singleProviderConfig,
+      fetcher: {
+        async fetch() {
+          calls += 1;
+          return new Response("upstream down", { status: 503 });
+        },
+      },
+    });
+    // Request 1: 3 attempts (threshold=3) → 502 + key enters cooldown.
+    const first = await call(handler, { model: "m1" });
+    expect(first.status).toBe(502);
+    expect(calls).toBe(3);
+
+    // Request 2: must immediately 503 NO_CHANNEL without hitting upstream.
+    const second = await call(handler, { model: "m1" });
+    expect(second.status).toBe(503);
+    expect(calls).toBe(3);
+  });
+
+  it("serves GET /version with worker runtime and capabilities (ADR-0006)", async () => {
+    const handler = createHandler(baseDeps);
+    const resp = await handler(new Request("https://gw.test/version"), {});
+    expect(resp.status).toBe(200);
+    await expect(resp.json()).resolves.toMatchObject({
+      runtime: "worker",
+      capabilities: { sse: false, local_tz: false },
+    });
+  });
 });

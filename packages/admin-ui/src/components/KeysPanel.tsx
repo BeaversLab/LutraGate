@@ -2,10 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronRight } from "lucide-react";
 import { PROVIDER_USAGE_TYPES } from "@lutragate/core";
+import type { KeyCooldownEvent } from "@lutragate/core";
 import type { AdminApi, KeyRow, ProviderRow } from "../lib/api";
 import { formatLimit, parseLimitInput } from "../lib/quota";
 import { toErrorMessage } from "../lib/error";
 import { formatDateTime } from "../lib/format";
+import { KEY_COOLDOWN_EVENT } from "../lib/server-events";
 import { useConfirm } from "./ConfirmModal";
 import { Modal } from "./Modal";
 import { useToast } from "./Toast";
@@ -33,6 +35,18 @@ export function formatLastUsed(ts: number, now: number, t: (key: string, opts?: 
   if (minutes < 60) return t("keys.usage.minutesAgo", { n: minutes });
   if (minutes < 60 * 24) return t("keys.usage.hoursAgo", { n: Math.floor(minutes / 60) });
   return formatDateTime(ts);
+}
+
+/** 冷却事件 → toast 原因文案（冷却推送 01）：timeout/network 走 i18n，http 带
+ * 状态码，未知兜底服务端 error 原文。 */
+export function cooldownReasonText(
+  event: KeyCooldownEvent,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+): string {
+  if (event.kind === "timeout") return t("keys.cooldownReasonTimeout");
+  if (event.kind === "network") return t("keys.cooldownReasonNetwork");
+  if (event.kind === "http") return t("keys.cooldownReasonHttp", { status: event.status ?? "?" });
+  return event.error ?? t("keys.cooldownReasonUnknown");
 }
 
 /**
@@ -69,6 +83,7 @@ export function KeysPanel({ api }: { api: AdminApi }) {
       const [k, p] = await Promise.all([api.listKeys(), api.listProviders()]);
       setKeys(k);
       setProviders(p);
+      setNow(Date.now());
       setError(null);
     } catch (err) {
       setError(toErrorMessage(err));
@@ -78,6 +93,35 @@ export function KeysPanel({ api }: { api: AdminApi }) {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // 冷却推送（冷却推送 01）：badge/按钮用快照时间 now 门控（冷却列只在触发/
+  // reset 时写库，自然过期后 DB 陈旧——本地时钟到期即自动消失）。仅当有行在
+  // 冷却时开 1s tick，避免常驻定时器。
+  const [now, setNow] = useState(() => Date.now());
+  const anyCooling = keys.some((k) => k.cooldown_until > now);
+  useEffect(() => {
+    if (!anyCooling) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [anyCooling]);
+
+  useEffect(() => {
+    const onCooldown = (e: Event) => {
+      const detail = (e as CustomEvent<KeyCooldownEvent>).detail;
+      void refresh();
+      if (detail) {
+        showToast(
+          t("keys.cooldownNotice", {
+            provider: detail.provider_name ?? t("keys.cooldownUnknownProvider"),
+            hint: detail.key_hint ?? "",
+            reason: cooldownReasonText(detail, (k, o) => t(k, o ?? {})),
+          }),
+        );
+      }
+    };
+    window.addEventListener(KEY_COOLDOWN_EVENT, onCooldown);
+    return () => window.removeEventListener(KEY_COOLDOWN_EVENT, onCooldown);
+  }, [refresh, showToast, t]);
 
   const providerName = (id: string) => providers.find((p) => p.id === id)?.name ?? id;
   const providerType = (id: string) => providers.find((p) => p.id === id)?.type ?? "";
@@ -233,7 +277,7 @@ export function KeysPanel({ api }: { api: AdminApi }) {
                     <span className="item-title">
                       <strong>{providerName(k.provider_id)}</strong>
                       <span className="mono">****{k.key_hint}</span>
-                      {k.cooldown_until > Date.now() && (
+                      {k.cooldown_until > now && (
                         <>
                           <span className="badge warn">{t("providers.health.cooling")}</span>
                           {/* 异常恢复入口就在异常处：清失败计数 + 立即解除冷却。 */}

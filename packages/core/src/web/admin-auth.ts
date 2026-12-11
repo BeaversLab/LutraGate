@@ -13,6 +13,11 @@ import { sha256Hex } from "./tokens";
 export interface AdminDb {
   all<T = Record<string, unknown>>(sql: string, params: unknown[]): Promise<T[]>;
   run(sql: string, params: unknown[]): Promise<{ changes: number }>;
+  /**
+   * 可选原子批处理（Server 走 SQLite transaction，Worker 走 D1 batch）。
+   * 未实现的测试替身由调用方退化为顺序 run。
+   */
+  batch?(statements: ReadonlyArray<{ sql: string; params: unknown[] }>): Promise<void>;
 }
 
 /** Allowed cross-origin browser origins: local web app and the Tauri shell (spec §3.5). */

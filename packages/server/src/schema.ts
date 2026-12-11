@@ -1,206 +1,114 @@
+import m0001 from "../../core/migrations/0001_init.sql" with { type: "text" };
+import m0002 from "../../core/migrations/0002_provider_type.sql" with { type: "text" };
+import m0003 from "../../core/migrations/0003_provider_endpoints.sql" with { type: "text" };
+import m0004 from "../../core/migrations/0004_users_management_tokens.sql" with { type: "text" };
+import m0005 from "../../core/migrations/0005_access_keys_grants.sql" with { type: "text" };
+import m0006 from "../../core/migrations/0006_request_log_attribution.sql" with { type: "text" };
+import m0007 from "../../core/migrations/0007_quota_limits.sql" with { type: "text" };
+import m0008 from "../../core/migrations/0008_access_control.sql" with { type: "text" };
+import m0009 from "../../core/migrations/0009_management_credentials.sql" with { type: "text" };
+import m0010 from "../../core/migrations/0010_credentials_to_key.sql" with { type: "text" };
+import m0011 from "../../core/migrations/0011_log_key_index.sql" with { type: "text" };
+import m0012 from "../../core/migrations/0012_log_error_message.sql" with { type: "text" };
+import m0013 from "../../core/migrations/0013_log_cached_tokens.sql" with { type: "text" };
+import m0014 from "../../core/migrations/0014_log_composite_indexes.sql" with { type: "text" };
+
 /**
- * SQLite schema for the server form — identical to spec §3.3 and to
- * packages/worker/migrations/0001_init.sql (D1). Keep all three in sync.
+ * 统一 SQL 迁移执行器（ADR-0006）：静态内嵌 packages/core/migrations/*.sql
+ * （与 Cloudflare D1 共享唯一真相源，同时兼容 `bun build --compile` 单二进制，
+ * 运行期零磁盘扫描依赖），并通过 schema_migrations 表记录已应用版本。
+ *
+ * - 新库：严格顺序执行 0001..N，不允许吞错；
+ * - 旧库（无 schema_migrations 表但已有业务表）：首次补录时逐条执行并仅容忍
+ *   幂等冲突（表/索引/列已存在或已删列），将旧库平滑纳入版本表管理。
  */
-export const DDL = `
-CREATE TABLE IF NOT EXISTS provider (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL,
-  type TEXT NOT NULL DEFAULT 'custom',
-  enabled INTEGER NOT NULL DEFAULT 1,
-  weight INTEGER NOT NULL DEFAULT 1,
-  cooldown_failure_threshold INTEGER NOT NULL DEFAULT 0,
-  cooldown_ms INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS provider_endpoint (
-  id TEXT PRIMARY KEY,
-  provider_id TEXT NOT NULL REFERENCES provider(id) ON DELETE CASCADE,
-  protocol TEXT NOT NULL,
-  base_url TEXT NOT NULL,
-  UNIQUE(provider_id, protocol)
-);
-CREATE TABLE IF NOT EXISTS provider_key (
-  id TEXT PRIMARY KEY,
-  provider_id TEXT NOT NULL REFERENCES provider(id) ON DELETE CASCADE,
-  encrypted_key TEXT NOT NULL,
-  key_hint TEXT NOT NULL,
-  enabled INTEGER NOT NULL DEFAULT 1,
-  cooldown_until INTEGER NOT NULL DEFAULT 0,
-  failure_count INTEGER NOT NULL DEFAULT 0,
-  daily_token_limit INTEGER NOT NULL DEFAULT 0,
-  daily_request_limit INTEGER NOT NULL DEFAULT 0,
-  management_credentials TEXT,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS model_mapping (
-  id TEXT PRIMARY KEY,
-  client_model TEXT NOT NULL,
-  provider_id TEXT NOT NULL REFERENCES provider(id) ON DELETE CASCADE,
-  upstream_model TEXT NOT NULL,
-  enabled INTEGER NOT NULL DEFAULT 1,
-  UNIQUE(client_model, provider_id)
-);
-CREATE TABLE IF NOT EXISTS request_log (
-  id TEXT PRIMARY KEY,
-  request_id TEXT NOT NULL,
-  ts INTEGER NOT NULL,
-  client_model TEXT NOT NULL, upstream_model TEXT,
-  provider_id TEXT, key_id TEXT,
-  user_id TEXT, access_key_id TEXT,
-  prompt_tokens INTEGER, completion_tokens INTEGER, cached_tokens INTEGER,
-  latency_ms INTEGER, status INTEGER NOT NULL,
-  error_type TEXT, error_message TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_log_ts ON request_log(ts);
-CREATE INDEX IF NOT EXISTS idx_log_model ON request_log(client_model);
--- idx_log_user / idx_log_access_key 依赖多用户新增列，在 migrate() 里建
--- （旧库先补列再建索引；新库列由本 DDL 创建，索引同样由 migrate 补上）。
-CREATE TABLE IF NOT EXISTS admin_audit (
-  id TEXT PRIMARY KEY, ts INTEGER NOT NULL,
-  action TEXT NOT NULL, target TEXT, detail TEXT, actor_user_id TEXT
-);
-CREATE TABLE IF NOT EXISTS user (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE,
-  role TEXT NOT NULL CHECK (role IN ('administrator', 'user')),
-  enabled INTEGER NOT NULL DEFAULT 1,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS management_token (
-  id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
-  token_hash TEXT NOT NULL UNIQUE,
-  key_hint TEXT NOT NULL,
-  enabled INTEGER NOT NULL DEFAULT 1,
-  expires_at INTEGER NOT NULL DEFAULT 0,
-  last_used_at INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS access_key (
-  id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,
-  key_hash TEXT NOT NULL UNIQUE,
-  key_hint TEXT NOT NULL,
-  enabled INTEGER NOT NULL DEFAULT 1,
-  expires_at INTEGER NOT NULL DEFAULT 0,
-  ip_allowlist TEXT NOT NULL DEFAULT '[]',
-  daily_token_limit INTEGER NOT NULL DEFAULT 0,
-  daily_request_limit INTEGER NOT NULL DEFAULT 0,
-  max_concurrency INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS user_key_grant (
-  id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
-  provider_key_id TEXT NOT NULL REFERENCES provider_key(id) ON DELETE CASCADE,
-  daily_token_limit INTEGER NOT NULL DEFAULT 0,
-  daily_request_limit INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL,
-  UNIQUE(user_id, provider_key_id)
-);
-`;
 
 export interface MigrateDb {
   exec(sql: string): unknown;
-  prepare(sql: string): { all(...params: unknown[]): unknown[] };
+  prepare(sql: string): {
+    all(...params: unknown[]): unknown[];
+    run(...params: unknown[]): unknown;
+  };
+}
+
+const MIGRATIONS: ReadonlyArray<{ name: string; sql: string }> = [
+  { name: "0001_init.sql", sql: m0001 },
+  { name: "0002_provider_type.sql", sql: m0002 },
+  { name: "0003_provider_endpoints.sql", sql: m0003 },
+  { name: "0004_users_management_tokens.sql", sql: m0004 },
+  { name: "0005_access_keys_grants.sql", sql: m0005 },
+  { name: "0006_request_log_attribution.sql", sql: m0006 },
+  { name: "0007_quota_limits.sql", sql: m0007 },
+  { name: "0008_access_control.sql", sql: m0008 },
+  { name: "0009_management_credentials.sql", sql: m0009 },
+  { name: "0010_credentials_to_key.sql", sql: m0010 },
+  { name: "0011_log_key_index.sql", sql: m0011 },
+  { name: "0012_log_error_message.sql", sql: m0012 },
+  { name: "0013_log_cached_tokens.sql", sql: m0013 },
+  { name: "0014_log_composite_indexes.sql", sql: m0014 },
+];
+
+function splitStatements(sql: string): string[] {
+  return sql
+    .split("\n")
+    .filter((line) => !line.trimStart().startsWith("--"))
+    .join("\n")
+    .split(";")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+}
+
+function isIdempotentLegacyError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes("already exists") ||
+    msg.includes("duplicate column name") ||
+    msg.includes("no such column")
+  );
 }
 
 /**
- * 旧库升级（等价于 D1 migrations 0002/0003，已应用则跳过）：
- * 0002 provider.type；0003 端点表 + base_url 搬迁 + 删列。
+ * 将数据库迁移到最新 schema（幂等，已应用的迁移不再重复执行）。
  */
 export function migrate(db: MigrateDb): void {
-  try {
-    db.exec("ALTER TABLE provider ADD COLUMN type TEXT NOT NULL DEFAULT 'custom'");
-  } catch {
-    // 列已存在（新库由 DDL 直接创建）
-  }
-  const columns = db.prepare("PRAGMA table_info(provider)").all() as Array<{ name: string }>;
-  if (columns.some((c) => c.name === "base_url")) {
-    db.exec(
-      `INSERT OR IGNORE INTO provider_endpoint (id, provider_id, protocol, base_url)
-       SELECT 'migrated-' || id, id, 'openai', base_url FROM provider WHERE base_url IS NOT NULL AND base_url != ''`,
-    );
-    db.exec("ALTER TABLE provider DROP COLUMN base_url");
-  }
-  // 0004 多用户：审计加操作者列（新库由 DDL 直接创建）。
-  try {
-    db.exec("ALTER TABLE admin_audit ADD COLUMN actor_user_id TEXT");
-  } catch {
-    // 列已存在
-  }
-  // 0006 多用户：请求日志归属列与索引（新库列由 DDL 直接创建）。索引必须
-  // 在列补齐后建——放在 DDL 里会在未升级的旧库上报 no such column。
-  for (const column of ["user_id", "access_key_id"]) {
-    try {
-      db.exec(`ALTER TABLE request_log ADD COLUMN ${column} TEXT`);
-    } catch {
-      // 列已存在
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      name TEXT PRIMARY KEY,
+      applied_at INTEGER NOT NULL
+    )
+  `);
+
+  const applied = new Set(
+    (db.prepare("SELECT name FROM schema_migrations").all() as Array<{ name: string }>).map(
+      (r) => r.name,
+    ),
+  );
+  // 历史库（在引入 schema_migrations 前已由旧 DDL/migrate 创建）：首次升级时容忍幂等冲突。
+  const hasExistingTables =
+    applied.size === 0 &&
+    (
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'provider'")
+        .all() as Array<{ name: string }>
+    ).length > 0;
+
+  const insertRecord = db.prepare(
+    "INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)",
+  );
+
+  for (const migration of MIGRATIONS) {
+    if (applied.has(migration.name)) continue;
+    if (!hasExistingTables) {
+      db.exec(migration.sql);
+    } else {
+      for (const stmt of splitStatements(migration.sql)) {
+        try {
+          db.exec(stmt);
+        } catch (err) {
+          if (!isIdempotentLegacyError(err)) throw err;
+        }
+      }
     }
-  }
-  db.exec("CREATE INDEX IF NOT EXISTS idx_log_user ON request_log(user_id)");
-  db.exec("CREATE INDEX IF NOT EXISTS idx_log_access_key ON request_log(access_key_id)");
-  // 0011：key_id 索引（Key 管理列表 last_used_at 子查询）。
-  db.exec("CREATE INDEX IF NOT EXISTS idx_log_key ON request_log(key_id)");
-  // 0012 日志错误详情（打磨轮 B）：上游失败截断摘要；新库由 DDL 直接创建。
-  try {
-    db.exec("ALTER TABLE request_log ADD COLUMN error_message TEXT");
-  } catch {
-    // 列已存在
-  }
-  // 0013 缓存命中列（usage-cached）：命中量并入 prompt_tokens 后另列记录；
-  // 新库由 DDL 直接创建。
-  try {
-    db.exec("ALTER TABLE request_log ADD COLUMN cached_tokens INTEGER");
-  } catch {
-    // 列已存在
-  }
-  // 0007 配额（quota 01）：三表限额列（新库由 DDL 直接创建）。0 = 不限。
-  const quotaColumns: Array<[table: string, column: string]> = [
-    ["access_key", "daily_token_limit"],
-    ["access_key", "daily_request_limit"],
-    ["access_key", "max_concurrency"],
-    ["user_key_grant", "daily_token_limit"],
-    ["user_key_grant", "daily_request_limit"],
-    ["provider_key", "daily_token_limit"],
-    ["provider_key", "daily_request_limit"],
-  ];
-  for (const [table, column] of quotaColumns) {
-    try {
-      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
-    } catch {
-      // 列已存在
-    }
-  }
-  // 0008 访问控制（access-control 01）：凭证生命周期与冷却覆盖（新库由 DDL
-  // 直接创建）。0/空 = 不启用。ip_allowlist 是 JSON 字符串数组（双栈 CIDR）。
-  const accessControlColumns: Array<[table: string, column: string, definition: string]> = [
-    ["access_key", "expires_at", "INTEGER NOT NULL DEFAULT 0"],
-    ["access_key", "ip_allowlist", "TEXT NOT NULL DEFAULT '[]'"],
-    ["management_token", "expires_at", "INTEGER NOT NULL DEFAULT 0"],
-    ["management_token", "last_used_at", "INTEGER NOT NULL DEFAULT 0"],
-    ["provider", "cooldown_failure_threshold", "INTEGER NOT NULL DEFAULT 0"],
-    ["provider", "cooldown_ms", "INTEGER NOT NULL DEFAULT 0"],
-  ];
-  for (const [table, column, definition] of accessControlColumns) {
-    try {
-      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-    } catch {
-      // 列已存在
-    }
-  }
-  // 0010 凭证下沉 key 级（provider-usage 04）：provider_key 加列；provider 列
-  // 删除（0009 引入，生产无数据；旧库可能两态都存在，DROP 防御性 try/catch）。
-  try {
-    db.exec("ALTER TABLE provider_key ADD COLUMN management_credentials TEXT");
-  } catch {
-    // 列已存在
-  }
-  try {
-    db.exec("ALTER TABLE provider DROP COLUMN management_credentials");
-  } catch {
-    // 列已删除（新库由 0010 迁移或从未有过）
+    insertRecord.run(migration.name, Date.now());
   }
 }

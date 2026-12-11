@@ -2,9 +2,8 @@ import { Fragment, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { AccessKeyRow, AdminApi, Identity, LogRow, ProviderRow, UserRow } from "../lib/api";
 import { effectiveWindow, filterLogs, loadTimeRangePref, saveTimeRangePref, type TimeRange } from "../lib/aggregate";
-import type { LogStore } from "../lib/logstore";
+import { fetchLogsWindow } from "../lib/analysis-source";
 import { exportCsv } from "../lib/csv";
-import { useLogSync } from "../hooks/useLogSync";
 import { keyDisplayName, deletedKeyName } from "./KeyTrendChart";
 import { TimeRangeBar } from "./TimeRangeBar";
 import { formatClock, formatLogTime } from "../lib/format";
@@ -45,18 +44,20 @@ function isFailedRow(row: LogRow): boolean {
 
 export function RawLogPanel({
   api,
-  db,
   identity,
   selfOnly = false,
 }: {
   api: AdminApi;
-  db: LogStore;
   /** 我的入口：行范围钉定该身份的 user_id。 */
   identity?: Identity;
   selfOnly?: boolean;
 }) {
   const { t } = useTranslation();
-  const sync = useLogSync(api, db);
+  const [reloadTick, setReloadTick] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [truncated, setTruncated] = useState(false);
+  const [lastLoadedAt, setLastLoadedAt] = useState<number | null>(null);
   const [logs, setLogs] = useState<LogRow[]>([]);
   const [providers, setProviders] = useState<ProviderRow[]>([]);
   const [users, setUsers] = useState<UserRow[]>([]);
@@ -81,15 +82,32 @@ export function RawLogPanel({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [copiedReq, setCopiedReq] = useState<string | null>(null);
 
-  // 本地镜像读取：ts 范围下推到 LogStore（spec desktop 03/05——模型/供应商/
-  // key/状态等过滤留在纯函数层），窗口变化即重查。
+  // 直接从服务端按时间窗拉取（ADR-0006：单一真相源，不再读本地 LogStore 镜像）。
   useEffect(() => {
-    const { from, to } = effectiveWindow(range, customFrom, customTo, Date.now());
-    db.listLogs(from, to).then(setLogs).catch(() => setLogs([]));
-    api.listProviders().then(setProviders).catch(() => setProviders([]));
-    api.listAccessKeys().then(setAccessKeys).catch(() => setAccessKeys([]));
-    if (!selfOnly) api.listUsers().then(setUsers).catch(() => setUsers([]));
-  }, [db, api, sync.lastSyncAt, selfOnly, range, customFrom, customTo]);
+    let cancelled = false;
+    setBusy(true);
+    const { from: winFrom, to: winTo } = effectiveWindow(range, customFrom, customTo, Date.now());
+    fetchLogsWindow(api, winFrom, winTo)
+      .then((res) => {
+        if (cancelled) return;
+        setLogs(res.logs);
+        setTruncated(res.truncated);
+        setLastLoadedAt(Date.now());
+        setLoadError(null);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setLogs([]);
+        setLoadError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setBusy(false);
+      });
+    api.listProviders().then((p) => { if (!cancelled) setProviders(p); }).catch(() => { if (!cancelled) setProviders([]); });
+    api.listAccessKeys().then((k) => { if (!cancelled) setAccessKeys(k); }).catch(() => { if (!cancelled) setAccessKeys([]); });
+    if (!selfOnly) api.listUsers().then((u) => { if (!cancelled) setUsers(u); }).catch(() => { if (!cancelled) setUsers([]); });
+    return () => { cancelled = true; };
+  }, [api, reloadTick, selfOnly, range, customFrom, customTo]);
 
   const models = useMemo(() => [...new Set(logs.map((l) => l.client_model))].sort(), [logs]);
   // 状态码选项从镜像推导（命中过的才可选）。
@@ -172,17 +190,16 @@ export function RawLogPanel({
       <div className="panel-head">
         <h2>{selfOnly ? t("logs.myTitle") : t("logs.title")}</h2>
         <div className="sync-status">
-          {sync.error && <span className="error" role="alert">{t("logs.syncFailed", { message: sync.error })}</span>}
-          {sync.lastResult?.truncated && <span className="hint">{t("logs.syncTruncated")}</span>}
-          {sync.lastSyncAt && !sync.error && (
+          {loadError && <span className="error" role="alert">{t("logs.syncFailed", { message: loadError })}</span>}
+          {truncated && <span className="hint">{t("logs.syncTruncated")}</span>}
+          {lastLoadedAt && !loadError && (
             <span className="hint">
-              {t("logs.lastSync", { time: formatClock(sync.lastSyncAt) })}
-              {sync.lastResult ? t("logs.lastSyncInserted", { n: sync.lastResult.inserted }) : ""}
+              {t("logs.lastSync", { time: formatClock(lastLoadedAt) })}
             </span>
           )}
           <button onClick={onExport}>{t("logs.exportCsv")}</button>
-          <button onClick={sync.syncNow} disabled={sync.busy}>
-            {sync.busy ? t("logs.syncing") : t("logs.syncNow")}
+          <button onClick={() => setReloadTick((n) => n + 1)} disabled={busy}>
+            {busy ? t("logs.syncing") : t("logs.syncNow")}
           </button>
         </div>
       </div>

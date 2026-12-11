@@ -51,7 +51,6 @@ describe("exportCsv", () => {
       "lutragate-logs.csv",
       [log({ id: "a" })],
       {
-        tauri: null,
         createObjectURL: (b) => {
           blobs.push(b);
           return `blob:${blobs.length}`;
@@ -62,27 +61,7 @@ describe("exportCsv", () => {
     expect(result).toBe("web");
     await new Promise((r) => setTimeout(r, 5)); // 回收延迟一拍（Safari 兼容）
     expect(urls).toEqual(["blob:1"]);
-    // jsdom Blob 无 text()——以类型与大小断言（全文内容由桌面路径 invoke 断言覆盖）。
     expect(blobs[0]!.type).toBe("text/csv;charset=utf-8");
     expect(blobs[0]!.size).toBeGreaterThan(0);
-  });
-
-  it("桌面路径：invoke save_text_file 传文件名与全文，返回 saved；取消返回 cancelled", async () => {
-    const calls: Array<{ cmd: string; args: Record<string, unknown> }> = [];
-    let reply: string | null = "/Users/x/导出.csv";
-    const tauri = {
-      invoke: async (cmd: string, args?: Record<string, unknown>) => {
-        calls.push({ cmd, args: args ?? {} });
-        return reply;
-      },
-    };
-    const saved = await exportCsv("a.csv", [log({ id: "b" })], { tauri });
-    expect(saved).toBe("saved");
-    expect(calls[0]!.cmd).toBe("save_text_file");
-    expect(calls[0]!.args.defaultName).toBe("a.csv");
-    expect(String(calls[0]!.args.contents).startsWith("id,request_id")).toBe(true);
-
-    reply = null; // 用户取消
-    expect(await exportCsv("a.csv", [], { tauri })).toBe("cancelled");
   });
 });

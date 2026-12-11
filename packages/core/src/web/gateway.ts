@@ -469,12 +469,18 @@ export function createGatewayHandler(deps: GatewayDeps) {
         rng: deps.rng,
       });
 
-      if (body.stream === true) {
+      // 仅在上游返回 2xx 时走流式逐 chunk 透传；4xx 或 executeWithRetry 合成的
+      // 502 UPSTREAM_ERROR 走 buffered 路径，确保提取 errorType/errorMessage 且
+      // 502 不误扣授权级/资产级配额。
+      if (body.stream === true && upstream.ok) {
         // Log when the stream fully flushes or aborts; usage comes from the
         // final SSE chunk / message_delta event when the provider sends one.
         // 并发槽与额度记账随流结束/中断/错误一并收尾（finally 语义）。
         const scanner = new SseUsageScanner();
+        let finished = false;
         const finishStream = (aborted: boolean) => {
+          if (finished) return;
+          finished = true;
           const usage = scanner.usage();
           log({
             status: upstream.status,

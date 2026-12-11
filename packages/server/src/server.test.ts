@@ -18,6 +18,7 @@ import {
   type LogSink,
 } from "@lutragate/core";
 import { SqliteAdminDb, SqlConfigStore, SqliteLogSink, openDb } from "./db";
+import { KeyEventBus } from "./events";
 import { createApp } from "./index";
 import { loadEnv, type ServerEnv } from "./env";
 
@@ -172,7 +173,7 @@ describe("sqlite adapter: upgrading a pre-multi-user database", () => {
     expect(rows[0]!.n).toBe(1);
     expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'idx_log_user'").get()).toBeTruthy();
     db.close();
-    rmSync(path);
+    for (const s of ["", "-wal", "-shm"]) { try { rmSync(path + s); } catch { /* noop */ } }
   });
 
   it("opens a pre-quota database (limit columns missing on three tables)", async () => {
@@ -213,7 +214,7 @@ describe("sqlite adapter: upgrading a pre-multi-user database", () => {
     const grants = db.prepare("SELECT COUNT(*) AS n FROM user_key_grant").all() as Array<{ n: number }>;
     expect(grants[0]!.n).toBe(1);
     db.close();
-    rmSync(path);
+    for (const s of ["", "-wal", "-shm"]) { try { rmSync(path + s); } catch { /* noop */ } }
   });
 
   it("opens a pre-access-control database (six v1.2 columns missing)", async () => {
@@ -254,7 +255,7 @@ describe("sqlite adapter: upgrading a pre-multi-user database", () => {
     const prov = db.prepare("SELECT cooldown_failure_threshold, cooldown_ms FROM provider WHERE id = 'legacy-prov'").get() as Record<string, number>;
     expect(prov).toEqual({ cooldown_failure_threshold: 0, cooldown_ms: 0 });
     db.close();
-    rmSync(path);
+    for (const s of ["", "-wal", "-shm"]) { try { rmSync(path + s); } catch { /* noop */ } }
   });
 
   it("opens a 02-era database (credentials migrate from provider to provider_key)", async () => {
@@ -283,7 +284,7 @@ describe("sqlite adapter: upgrading a pre-multi-user database", () => {
     const pk = db.prepare("SELECT management_credentials FROM provider_key WHERE id = 'legacy-pk'").get() as Record<string, unknown>;
     expect(pk).toEqual({ management_credentials: null });
     db.close();
-    rmSync(path);
+    for (const s of ["", "-wal", "-shm"]) { try { rmSync(path + s); } catch { /* noop */ } }
   });
 });
 
@@ -1482,5 +1483,264 @@ describe("built-in web UI static serving (builtin-web 01)", () => {
       headers: { origin: "https://evil.example", "x-admin-token": "admin-secret" },
     });
     expect(evil.status).toBe(403);
+  });
+});
+
+// ---- 冷却推送（SSE /admin/events，server 形态专属；冷却推送 01）--------------------
+
+describe("cooldown push: SSE /admin/events (server form)", () => {
+  // 与「admin API」describe 内的同名 helper 同口径（彼处为 describe 私有）。
+  function adminReq(method: string, path: string, body?: unknown): Request {
+    return new Request(`http://gw${path}`, {
+      method,
+      headers: { "x-admin-token": "admin-secret", "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  }
+
+  function adminDeps() {
+    return {
+      db: adminDb,
+      credentials: { adminToken: srvEnv.adminToken },
+      encryptionKey: srvEnv.encryptionKey,
+      invalidate: () => cache.invalidate(),
+      now: () => T0,
+    };
+  }
+
+  /** 读取 SSE 流的下一块文本（带超时兜底，防测试挂死）。结构类型规避 bun/DOM 流库类型漂移。 */
+  async function readChunk(
+    reader: { read(): Promise<{ value: Uint8Array | undefined; done: boolean }> },
+    timeoutMs = 2_000,
+  ): Promise<string> {
+    const timer = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("read timeout")), timeoutMs));
+    const { value, done } = await Promise.race([reader.read(), timer]);
+    if (done) return "";
+    return new TextDecoder().decode(value ?? new Uint8Array());
+  }
+
+  it("reset_cooldown zeroes the DB columns, returns zeroed fields and notifies the runtime map", async () => {
+    await seedConfig();
+    const keyId = "V1StGXR8_Z5jdHi6B-myC";
+    await adminDb.run("UPDATE provider_key SET cooldown_until = ?, failure_count = 3 WHERE id = ?", [T0 + 60_000, keyId]);
+
+    const resets: string[] = [];
+    const resp = await handleAdmin(
+      adminReq("PUT", `/admin/keys/${keyId}`, { reset_cooldown: true }),
+      { ...adminDeps(), onCooldownReset: (id: string) => resets.push(id) },
+    );
+    expect(resp.status).toBe(200);
+    // 响应体带清零后的两列（admin-ui 的 KeyRow 完整消费）。
+    const body = (await resp.json()) as { cooldown_until: number; failure_count: number };
+    expect(body.cooldown_until).toBe(0);
+    expect(body.failure_count).toBe(0);
+    // 运行时冷却 map 同步清（server 注入 keyState.clearCooldown）。
+    expect(resets).toEqual([keyId]);
+
+    const rows = await adminDb.all<{ cooldown_until: number; failure_count: number }>(
+      "SELECT cooldown_until, failure_count FROM provider_key WHERE id = ?",
+      [keyId],
+    );
+    expect(rows[0]!.cooldown_until).toBe(0);
+    expect(rows[0]!.failure_count).toBe(0);
+  });
+
+  it("events route: no delegate → 404 envelope, POST → 404, user role → 403", async () => {
+    // Worker 口径：deps 无 events 委托 → 统一 error envelope 404。
+    const noDelegate = await handleAdmin(adminReq("GET", "/admin/events"), adminDeps());
+    expect(noDelegate.status).toBe(404);
+    expect(((await noDelegate.json()) as { error: { code: string } }).error.code).toBe("NOT_FOUND");
+
+    // SSE 端点只接 GET；POST 即便有委托也 404。
+    const posted = await handleAdmin(adminReq("POST", "/admin/events"), {
+      ...adminDeps(),
+      events: () => new Response(": connected\n\n", { headers: { "content-type": "text/event-stream" } }),
+    });
+    expect(posted.status).toBe(404);
+
+    // user 角色 403（events 不在 USER_RESOURCES，administrator 专属）。
+    const created = await handleAdmin(adminReq("POST", "/admin/users", { name: "mallory", role: "user" }), adminDeps());
+    expect(created.status).toBe(201);
+    const mallory = (await created.json()) as { management_token: string };
+    const forbidden = await handleAdmin(
+      new Request("http://gw/admin/events", { headers: { "x-admin-token": mallory.management_token } }),
+      { ...adminDeps(), events: () => new Response(": connected\n\n") },
+    );
+    expect(forbidden.status).toBe(403);
+  });
+
+  it("createApp end-to-end: 502 upstream → cooldown event on SSE + persisted columns → reset recovers routing", async () => {
+    // 文件库：createApp 内部开自己的连接，测试用第二连接播种。
+    const dir = mkdtempSync(join(tmpdir(), "lutragate-sse-e2e-"));
+    const dbPath = join(dir, "test.db");
+    // 单 key 单映射：默认阈值 3 → 单请求 3 次尝试即触发冷却；第 4 次上游调用恢复 200。
+    const sseKid = "V1StGXR8_Z5jdHi6B-s1A";
+    const ssePid = "V1StGXR8_Z5jdHi6B-p1A";
+    const sseLgk = "lgk_sse-e2e-secret-01";
+    const upstream502 = new Response("upstream 502", { status: 502 });
+    const upstreamOk = new Response('{"ok":true}', { status: 200 });
+
+    try {
+      const bus = new KeyEventBus();
+      const app = createApp({
+        env: env(),
+        dbPath,
+        fetcher: mockFetcher([upstream502, upstream502, upstream502, upstreamOk]),
+        keyEventBus: bus,
+        sseHeartbeatMs: 60_000, // 测试窗口内不心跳，readChunk 只读到事件帧。
+      });
+
+      const cryptoKey = await importEncryptionKey(TEST_ENCRYPTION_KEY);
+      const encrypted = await encryptApiKey(cryptoKey, PLAINTEXT_KEY);
+      const seedDb = openDb(dbPath);
+      const seedAdminDb = new SqliteAdminDb(seedDb);
+      const seedRows: Array<[string, unknown[]]> = [
+        ["INSERT INTO provider (id, name, type, enabled, weight, created_at, updated_at) VALUES (?, 'p-a', 'custom', 1, 1, ?, ?)", [ssePid, T0, T0]],
+        ["INSERT INTO provider_endpoint (id, provider_id, protocol, base_url) VALUES ('ep-sse', ?, 'openai', 'https://sse.test')", [ssePid]],
+        ["INSERT INTO provider_key (id, provider_id, encrypted_key, key_hint, enabled, cooldown_until, failure_count, created_at, updated_at) VALUES (?, ?, ?, 'cret', 1, 0, 0, ?, ?)", [sseKid, ssePid, encrypted, T0, T0]],
+        ["INSERT INTO model_mapping (id, client_model, provider_id, upstream_model, enabled) VALUES ('V1StGXR8_Z5jdHi6B-m1A', 'm1', ?, 'a-up', 1)", [ssePid]],
+        ["INSERT INTO user (id, name, role, enabled, created_at, updated_at) VALUES (?, 'alice', 'user', 1, ?, ?)", [UID, T0, T0]],
+        ["INSERT INTO access_key (id, user_id, name, key_hash, key_hint, enabled, created_at, updated_at) VALUES (?, ?, 'seed', ?, ?, 1, ?, ?)", [AKID, UID, await sha256Hex(sseLgk), sseLgk.slice(-4), T0, T0]],
+        ["INSERT INTO user_key_grant (id, user_id, provider_key_id, created_at) VALUES ('V1StGXR8_Z5jdHi6B-gr1', ?, ?, ?)", [UID, sseKid, T0]],
+      ];
+      for (const [sql, params] of seedRows) await seedAdminDb.run(sql, params);
+      seedDb.close();
+
+      // SSE 订阅先就位（CORS 头须透传到流式响应——浏览器读 body 的前提）。
+      const sse = await app.request("http://gw/admin/events", {
+        headers: { "x-admin-token": "admin-secret", accept: "text/event-stream", origin: "http://localhost:5173" },
+      });
+      expect(sse.status).toBe(200);
+      expect(sse.headers.get("content-type")).toContain("text/event-stream");
+      expect(sse.headers.get("access-control-allow-origin")).toBe("http://localhost:5173");
+      const reader = sse.body!.getReader();
+      expect(await readChunk(reader)).toBe(": connected\n\n");
+
+      // 一次网关请求：3 次尝试全 502 → 第 3 次失败达到阈值 → 冷却 + 事件 + 502。
+      const gw = await app.request("http://gw/v1/chat/completions", {
+        method: "POST",
+        headers: { authorization: `Bearer ${sseLgk}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "m1", messages: [{ role: "user", content: "hi" }] }),
+      });
+      expect(gw.status).toBe(502);
+
+      const frame = await readChunk(reader);
+      const prefix = "event: key.cooldown\ndata: ";
+      expect(frame.startsWith(prefix)).toBe(true);
+      const event = JSON.parse(frame.slice(prefix.length, -2)) as {
+        type: string; key_id: string; cooldown_until: number; failure_count: number;
+        provider_id: string; provider_name: string; key_hint: string;
+        kind: string; status: number; error: string;
+      };
+      expect(event).toMatchObject({
+        type: "key.cooldown",
+        key_id: sseKid,
+        failure_count: 3,
+        provider_id: ssePid,
+        provider_name: "p-a",
+        key_hint: "cret",
+        kind: "http",
+        status: 502,
+        error: "p-a HTTP 502",
+      });
+      expect(event.cooldown_until).toBeGreaterThan(Date.now());
+
+      // 运行时状态镜像已写回 DB（fire-and-forget 写入 → 轮询等待落库）。
+      let keyRow: { cooldown_until: number; failure_count: number } | undefined;
+      for (let i = 0; i < 50; i++) {
+        const keys = await app.request("http://gw/admin/keys", { headers: { "x-admin-token": "admin-secret" } });
+        const list = (await keys.json()) as Array<{ id: string; cooldown_until: number; failure_count: number }>;
+        const row = list.find((k) => k.id === sseKid);
+        if (row !== undefined && row.cooldown_until > 0) {
+          keyRow = row;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(keyRow).toMatchObject({ cooldown_until: event.cooldown_until, failure_count: 3 });
+
+      // PUT reset：DB 清零 + 响应带零值（badge/恢复按钮据此消失）。
+      const reset = await app.request(`http://gw/admin/keys/${sseKid}`, {
+        method: "PUT",
+        headers: { "x-admin-token": "admin-secret", "content-type": "application/json" },
+        body: JSON.stringify({ reset_cooldown: true }),
+      });
+      expect(reset.status).toBe(200);
+      expect(((await reset.json()) as { cooldown_until: number }).cooldown_until).toBe(0);
+
+      // 运行时 map 已清：第 4 次上游调用（脚本化的 200）放行，而非 503 ALL_COOLDOWN。
+      const recovered = await app.request("http://gw/v1/chat/completions", {
+        method: "POST",
+        headers: { authorization: `Bearer ${sseLgk}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "m1", messages: [{ role: "user", content: "hi" }] }),
+      });
+      expect(recovered.status).toBe(200);
+
+      reader.cancel();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("hydrates unexpired cooldowns on restart, rejects evil OPTIONS on /admin, and advertises /version capabilities (ADR-0006)", async () => {
+    const { mkdtempSync, rmSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "lutragate-hydrate-"));
+    const dbPath = join(dir, "test.db");
+    const hydPid = "V1StGXR8_Z5jdHi6B-hyP";
+    const hydKid = "V1StGXR8_Z5jdHi6B-hyK";
+    const hydLgk = "lgk_hydrate_cooldown_key_1234";
+    const futureUntil = Date.now() + 60_000;
+    try {
+      const cryptoKey = await importEncryptionKey(srvEnv.encryptionKey);
+      const encrypted = await encryptApiKey(cryptoKey, PLAINTEXT_KEY);
+      const seedDb = openDb(dbPath);
+      const seedAdminDb = new SqliteAdminDb(seedDb);
+      await seedAdminDb.batch([
+        { sql: "INSERT INTO provider (id, name, type, enabled, weight, created_at, updated_at) VALUES (?, 'p-h', 'custom', 1, 1, ?, ?)", params: [hydPid, T0, T0] },
+        { sql: "INSERT INTO provider_endpoint (id, provider_id, protocol, base_url) VALUES ('ep-hyd', ?, 'openai', 'https://hyd.test')", params: [hydPid] },
+        { sql: "INSERT INTO provider_key (id, provider_id, encrypted_key, key_hint, enabled, cooldown_until, failure_count, created_at, updated_at) VALUES (?, ?, ?, 'hydk', 1, ?, 3, ?, ?)", params: [hydKid, hydPid, encrypted, futureUntil, T0, T0] },
+        { sql: "INSERT INTO model_mapping (id, client_model, provider_id, upstream_model, enabled) VALUES ('V1StGXR8_Z5jdHi6B-hyM', 'm1', ?, 'h-up', 1)", params: [hydPid] },
+        { sql: "INSERT INTO user (id, name, role, enabled, created_at, updated_at) VALUES (?, 'bob', 'user', 1, ?, ?)", params: [UID, T0, T0] },
+        { sql: "INSERT INTO access_key (id, user_id, name, key_hash, key_hint, enabled, created_at, updated_at) VALUES (?, ?, 'seed', ?, ?, 1, ?, ?)", params: [AKID, UID, await sha256Hex(hydLgk), hydLgk.slice(-4), T0, T0] },
+        { sql: "INSERT INTO user_key_grant (id, user_id, provider_key_id, created_at) VALUES ('V1StGXR8_Z5jdHi6B-hyG', ?, ?, ?)", params: [UID, hydKid, T0] },
+      ]);
+      seedDb.close();
+
+      let upstreamCalled = 0;
+      const app = createApp({
+        env: srvEnv,
+        dbPath,
+        fetcher: {
+          async fetch() {
+            upstreamCalled += 1;
+            return new Response("ok", { status: 200 });
+          },
+        },
+      });
+      const gw = await app.request("http://gw/v1/chat/completions", {
+        method: "POST",
+        headers: { authorization: `Bearer ${hydLgk}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: "m1", messages: [{ role: "user", content: "hi" }] }),
+      });
+      expect(gw.status).toBe(503);
+      expect(upstreamCalled).toBe(0);
+
+      const preflight = await app.request("http://gw/admin/providers", {
+        method: "OPTIONS",
+        headers: { origin: "https://evil.example" },
+      });
+      expect(preflight.status).toBe(403);
+
+      const ver = await app.request("http://gw/version");
+      expect(ver.status).toBe(200);
+      expect(await ver.json()).toMatchObject({
+        runtime: "server",
+        capabilities: { sse: true, local_tz: true },
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

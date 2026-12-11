@@ -1,4 +1,5 @@
 import type { Cooldowns } from "./select-channel";
+import type { FailureContext, FailureDetail } from "./key-events";
 
 /**
  * Per-key failure counting and cooldown state (spec §3.2).
@@ -14,8 +15,12 @@ export interface KeyState {
   /**
    * Record one failed attempt for a key.
    * Returns true if this failure pushed the key into cooldown.
+   * `context` carries the failure scene (provider identity + reason) and is
+   * forwarded to `onCooldown` on trigger; ignore-able for pure schedulers.
    */
-  recordFailure(keyId: string, now: number, override?: CooldownOverride): boolean;
+  recordFailure(keyId: string, now: number, override?: CooldownOverride, context?: FailureContext): boolean;
+  /** Admin recovery: drop runtime cooldown + in-flight failure count for this key. */
+  clearCooldown(keyId: string): void;
 }
 
 /**
@@ -33,8 +38,8 @@ export interface KeyStateOptions {
   threshold?: number;
   /** Cooldown duration in ms; default 60s. */
   cooldownMs?: number;
-  /** Notified when a key enters cooldown (spec §3.2 "并记日志"). */
-  onCooldown?: (keyId: string, cooldownUntil: number) => void;
+  /** Notified when a key enters cooldown (spec §3.2 "并记日志")；detail 为失败现场 + 计数。 */
+  onCooldown?: (keyId: string, cooldownUntil: number, detail?: FailureDetail) => void;
 }
 
 export const FAILURE_THRESHOLD_DEFAULT = 3;
@@ -45,7 +50,7 @@ export class InMemoryKeyState implements KeyState {
   readonly cooldowns = new Map<string, number>();
   readonly threshold: number;
   readonly cooldownMs: number;
-  private readonly onCooldown?: (keyId: string, cooldownUntil: number) => void;
+  private readonly onCooldown?: (keyId: string, cooldownUntil: number, detail?: FailureDetail) => void;
   private failureCounts = new Map<string, number>();
 
   constructor(options: KeyStateOptions = {}) {
@@ -54,7 +59,7 @@ export class InMemoryKeyState implements KeyState {
     this.onCooldown = options.onCooldown;
   }
 
-  recordFailure(keyId: string, now: number, override?: CooldownOverride): boolean {
+  recordFailure(keyId: string, now: number, override?: CooldownOverride, context?: FailureContext): boolean {
     const until = this.cooldowns.get(keyId);
     if (until !== undefined) {
       if (until >= now) {
@@ -73,10 +78,22 @@ export class InMemoryKeyState implements KeyState {
       const until = now + cooldownMs;
       this.cooldowns.set(keyId, until);
       this.failureCounts.delete(keyId);
-      this.onCooldown?.(keyId, until);
+      // detail = 失败现场（provider 身份 + 原因）+ 触发时计数快照。
+      const detail: FailureDetail = { ...(context ?? {}), failures: count };
+      this.onCooldown?.(keyId, until, detail);
       return true;
     }
     this.failureCounts.set(keyId, count);
     return false;
+  }
+
+  clearCooldown(keyId: string): void {
+    this.cooldowns.delete(keyId);
+    this.failureCounts.delete(keyId);
+  }
+
+  /** 启动回填：从持久化快照恢复尚未过期的冷却态（不触发 onCooldown 回调）。 */
+  seedCooldown(keyId: string, cooldownUntil: number): void {
+    this.cooldowns.set(keyId, cooldownUntil);
   }
 }

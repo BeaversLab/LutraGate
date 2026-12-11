@@ -12,4 +12,9 @@ export class D1AdminDb implements AdminDb {
     const res = await this.db.prepare(sql).bind(...params).run();
     return { changes: res.meta.changes ?? 0 };
   }
+
+  async batch(statements: ReadonlyArray<{ sql: string; params: unknown[] }>): Promise<void> {
+    if (statements.length === 0) return;
+    await this.db.batch(statements.map((s) => this.db.prepare(s.sql).bind(...s.params)));
+  }
 }

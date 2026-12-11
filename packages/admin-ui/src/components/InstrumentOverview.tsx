@@ -5,9 +5,7 @@ import type { UsageAnalysisContext } from "./UsageAnalysis";
 import { createPortal } from "react-dom";
 import type { AdminApi, LogRow, ProviderRow, AccessKeyRow, UserRow, Identity } from "../lib/api";
 import { loadAnalysisSource } from "../lib/analysis-source";
-import type { LogStore } from "../lib/logstore";
 import { isSuccessful, loadOverviewRangePref, saveOverviewRangePref, type OverviewRange } from "../lib/aggregate";
-import { useLogSync } from "../hooks/useLogSync";
 import { formatAxisDate, formatDateTime, formatLogTime } from "../lib/format";
 import "./instrument-overview.css";
 
@@ -56,9 +54,10 @@ function Help({ text, label }: { text: string; label?: string }) {
   };
   return <span className="io-help"><button type="button" className="io-help-trigger" aria-label={label ?? t("overview.helpDefault")} aria-describedby={position ? id : undefined} onMouseEnter={e => show(e.currentTarget)} onMouseLeave={hide} onFocus={e => show(e.currentTarget)} onBlur={() => setPosition(null)} onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); setPosition(null); } }}><CircleHelp size={14} aria-hidden="true" /></button>{position && createPortal(<span className="io-help-tooltip" id={id} role="tooltip" style={position} onMouseEnter={cancelHide} onMouseLeave={hide}>{text}</span>, document.body)}</span>;
 }
-export function InstrumentOverview({ api, db, onViewLogs, onAnalyze, identity }: { identity?: Identity; api: AdminApi; db: LogStore; onViewLogs?: () => void; onAnalyze?: (context: UsageAnalysisContext) => void }) {
+export function InstrumentOverview({ api, onViewLogs, onAnalyze, identity }: { identity?: Identity; api: AdminApi; onViewLogs?: () => void; onAnalyze?: (context: UsageAnalysisContext) => void }) {
   const { t } = useTranslation();
-  const sync = useLogSync(api, db);
+  const [reloadTick, setReloadTick] = useState(0);
+  const [truncated, setTruncated] = useState(false);
   const personal = identity !== undefined;
   const [logs, setLogs] = useState<LogRow[]>([]);
   const [providers, setProviders] = useState<ProviderRow[]>([]);
@@ -119,12 +118,12 @@ export function InstrumentOverview({ api, db, onViewLogs, onAnalyze, identity }:
   useEffect(() => {
     let active = true;
     setLoading(true);
-    loadAnalysisSource(api, db, identity, start, end)
-      .then(({ providers: p, keys: k, users: u, logs: l }) => { if (active) { setProviders(p); setKeys(k); setUsers(u); setLogs(l); setSnapshot(Date.now()); setError(null); } })
+    loadAnalysisSource(api, identity, start, end)
+      .then(({ providers: p, keys: k, users: u, logs: l, truncated: tr }) => { if (active) { setProviders(p); setKeys(k); setUsers(u); setLogs(l); setTruncated(tr); setSnapshot(Date.now()); setError(null); } })
       .catch(e => { if (active) setError(e instanceof Error ? e.message : String(e)); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [api, db, sync.lastSyncAt, range, customApplied, identity?.id]);
+  }, [api, reloadTick, range, customApplied, identity?.id]);
   function close() { drag.current = null; setPopover(false); openerRef.current?.focus(); }
   useEffect(() => {
     if (!popover) return;
@@ -211,14 +210,14 @@ export function InstrumentOverview({ api, db, onViewLogs, onAnalyze, identity }:
   let offset = 0;
   function choose(s: Selection, float = false) { openerRef.current = document.activeElement as HTMLElement; setSelection(s); setPopover(float); }
   return <section className="instrument-overview">
-    <header className="io-heading"><div><h2>{personal ? t("overview.myTitle") : t("overview.title")}</h2><Help label={t("overview.helpTitle")} text={personal ? t("overview.helpPersonal") : t("overview.helpAdmin")} /></div><div className="io-actions"><select aria-label={t("overview.rangeAria")} value={range} onChange={e => { const v = e.target.value as OverviewRange; changeRange(v); setRangeError(null); setSelection(null); setPopover(false); }}><option value="24h">{t("overview.range24h")}</option><option value={7}>{t("overview.rangeDays", { days: 7 })}</option><option value={14}>{t("overview.rangeDays", { days: 14 })}</option><option value={30}>{t("overview.rangeDays", { days: 30 })}</option><option value="custom">{t("overview.rangeCustom")}</option></select><Help label={sync.lastResult ? t("overview.syncHelpLabelCount", { n: sync.lastResult.inserted }) : t("overview.syncHelpLabel")} text={sync.lastResult ? `${t("overview.syncHelpInserted", { n: sync.lastResult.inserted })}${sync.lastResult.truncated ? t("overview.syncHelpTruncated") : t("overview.syncHelpDone")}` : t("overview.syncHelpIdle")} /><button disabled={sync.busy} onClick={sync.syncNow}><RefreshCw size={13} />{sync.busy ? t("overview.syncing") : t("overview.syncNow")}</button></div></header>
+    <header className="io-heading"><div><h2>{personal ? t("overview.myTitle") : t("overview.title")}</h2><Help label={t("overview.helpTitle")} text={personal ? t("overview.helpPersonal") : t("overview.helpAdmin")} /></div><div className="io-actions"><select aria-label={t("overview.rangeAria")} value={range} onChange={e => { const v = e.target.value as OverviewRange; changeRange(v); setRangeError(null); setSelection(null); setPopover(false); }}><option value="24h">{t("overview.range24h")}</option><option value={7}>{t("overview.rangeDays", { days: 7 })}</option><option value={14}>{t("overview.rangeDays", { days: 14 })}</option><option value={30}>{t("overview.rangeDays", { days: 30 })}</option><option value="custom">{t("overview.rangeCustom")}</option></select>{truncated && <Help label={t("overview.syncHelpLabel")} text={t("overview.syncHelpTruncated")} />}<button disabled={loading} onClick={() => setReloadTick(n => n + 1)}><RefreshCw size={13} />{loading ? t("overview.syncing") : t("overview.syncNow")}</button></div></header>
     {range === "custom" && <form className="io-custom-range" onSubmit={e => {
       e.preventDefault();
       const from = new Date(customFrom).getTime(); const to = new Date(customTo).getTime();
       if (!Number.isFinite(from) || !Number.isFinite(to) || from >= to) { setRangeError(t("overview.customRangeError")); return; }
       setRangeError(null); setCustomApplied({ from, to }); setSelection(null); setPopover(false);
     }}><label>{t("overview.customFrom")}<input aria-label={t("overview.customFrom")} type="datetime-local" required value={customFrom} onChange={e => setCustomFrom(e.target.value)} /></label><span>{t("overview.customSep")}</span><label>{t("overview.customTo")}<input aria-label={t("overview.customTo")} type="datetime-local" required value={customTo} onChange={e => setCustomTo(e.target.value)} /></label><button type="submit">{t("overview.customApply")}</button><Help label={t("overview.customHelpTitle")} text={`${t("overview.customHelpLocal")}${customApplied ? t("overview.customHelpApplied") : t("overview.customHelpIdle")}`} />{rangeError && <span role="alert" className="error">{rangeError}</span>}</form>}
-    {(error || sync.error) && <p className="error" role="alert">{t("overview.loadError", { message: error ?? sync.error ?? "" })}</p>}
+    {error && <p className="error" role="alert">{t("overview.loadError", { message: error })}</p>}
     {loading && <p role="status" className="io-notice">{t("overview.loading")}</p>}
     <div className="io-metrics">{[[t("overview.metricRequests"), number(total)], [t("overview.metricSuccessRate"), percent(success, total)], [t("overview.metricFailed"), number(failed)], [t("overview.metricPromptTokens"), number(windowLogs.reduce((s, l) => s + (l.prompt_tokens ?? 0), 0))], [t("overview.metricCompletionTokens"), number(windowLogs.reduce((s, l) => s + (l.completion_tokens ?? 0), 0))]].map(([name, value], i) => <div key={name}><span>{name}</span>{i === 2 ? <button onClick={() => choose({ kind: "failed", name: t("overview.selectAllFailed") }, true)}>{value}</button> : <strong>{value}</strong>}{i !== 1 && <span className={`io-metric-trend io-metric-trend-${i}`}><Bars values={series(windowLogs, i === 2 ? "failed" : i === 3 ? "prompt_tokens" : i === 4 ? "completion_tokens" : "requests")} mini label={i === 2 ? t("overview.trendFailed") : i === 3 ? t("overview.trendPrompt") : i === 4 ? t("overview.trendCompletion") : t("overview.trendRequests")} /></span>}</div>)}</div>
     <div className="io-visual-toolbar"><div role="group" aria-label={t("overview.metricToggleAria")}><button aria-pressed={metric === "requests"} onClick={() => setMetric("requests")}>{t("overview.metricRequestsBtn")}</button><button aria-pressed={metric === "tokens"} onClick={() => setMetric("tokens")}>{t("overview.metricTokensBtn")}</button><Help label={t("overview.flowHelpTitle")} text={`${t("overview.flowHelpBase")}${reducedMotion ? t("overview.flowHelpReduced") : t("overview.flowHelpPause")}`} /></div><button className="io-pause-control" disabled={reducedMotion} onClick={() => setPaused(v => !v)}>{paused || reducedMotion ? <Play size={13} /> : <Pause size={13} />}{paused || reducedMotion ? t("overview.resumeFlow") : t("overview.pauseFlow")}</button></div>

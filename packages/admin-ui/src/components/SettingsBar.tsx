@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EnvSelect } from "./EnvSelect";
 import type { AdminApi, ServerRelease } from "../lib/api";
-import { detectDesktopVersion } from "../lib/desktop-version";
 import { defaultGatewayUrl } from "../lib/envs";
 
 /** 连接设置草稿（multi-env 01）：新建/编辑环境共用的三字段。 */
@@ -86,8 +85,6 @@ export function SettingsBar({
     release === null
       ? ""
       : [release.tag, release.commit?.slice(0, 7)].filter(Boolean).join(" · ") || t("settings.versionUnknown");
-  // 桌面内嵌功能版本（open-core #36）：闭源壳在 bundle 前注入全局、值不可变；Web = null 不渲染。
-  const desktopVersion = detectDesktopVersion();
   // 空白名回退「默认」：编辑表单回填与取消复位共用同一口径（App 侧 envName 同规则）。
   const defaultName = t("settings.defaultEnvName");
   const initialName = initial.name === "" ? defaultName : initial.name;
@@ -200,12 +197,7 @@ export function SettingsBar({
           {t("settings.serverVersion", { version: serverVersionText })}
         </span>
       )}
-      {/* 关于信息（open-core #36）：内嵌 Web 前端版本常显（桌面嵌入的是构建期快照，
-          可能滞后于网关；Web 亦为真实版本）；桌面功能版本仅桌面形态注入时出现。 */}
       <span className="server-release">{t("settings.frontendVersion", { version: __APP_VERSION__ })}</span>
-      {desktopVersion !== null && (
-        <span className="server-release">{t("settings.desktopVersion", { version: desktopVersion })}</span>
-      )}
     </form>
   );
 }

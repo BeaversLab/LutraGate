@@ -6,19 +6,7 @@ import type { Fetcher } from "@lutragate/core";
 import { createHandler } from "./index";
 import type { Env } from "./env";
 import { decryptApiKey, importEncryptionKey } from "@lutragate/core";
-import migrationSql from "../migrations/0001_init.sql?raw";
-import migration2Sql from "../migrations/0002_provider_type.sql?raw";
-import migration3Sql from "../migrations/0003_provider_endpoints.sql?raw";
-import migration4Sql from "../migrations/0004_users_management_tokens.sql?raw";
-import migration5Sql from "../migrations/0005_access_keys_grants.sql?raw";
-import migration6Sql from "../migrations/0006_request_log_attribution.sql?raw";
-import migration7Sql from "../migrations/0007_quota_limits.sql?raw";
-import migration8Sql from "../migrations/0008_access_control.sql?raw";
-import migration9Sql from "../migrations/0009_management_credentials.sql?raw";
-import migration10Sql from "../migrations/0010_credentials_to_key.sql?raw";
-import migration11Sql from "../migrations/0011_log_key_index.sql?raw";
-import migration12Sql from "../migrations/0012_log_error_message.sql?raw";
-import migration13Sql from "../migrations/0013_log_cached_tokens.sql?raw";
+import { ALL_MIGRATIONS } from "./test-migrations";
 
 // 32-byte zero key in base64 (test only).
 const TEST_ENCRYPTION_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -90,7 +78,7 @@ async function callAs(token: string, method: string, path: string, body?: unknow
 }
 
 beforeAll(async () => {
-  const statements = [migrationSql, migration2Sql, migration3Sql, migration4Sql, migration5Sql, migration6Sql, migration7Sql, migration8Sql, migration9Sql, migration10Sql, migration11Sql, migration12Sql, migration13Sql].join(";").split(";").map((s) => s.trim()).filter(Boolean);
+  const statements = ALL_MIGRATIONS.join(";").split(";").map((s) => s.trim()).filter(Boolean);
   await db().batch(statements.map((s) => db().prepare(s)));
 });
 
@@ -2178,5 +2166,22 @@ describe("admin keys cooldown reset (异常恢复)", () => {
     const audit = await db().prepare("SELECT COUNT(*) AS n FROM admin_audit WHERE action = 'key.update' AND target = ?")
       .bind(k1.id).first<{ n: number }>();
     expect(audit!.n).toBeGreaterThan(0);
+  });
+});
+
+// ---- 冷却推送不支持（server 形态专属；worker 无 events 委托 → 统一 404）------------
+
+describe("cooldown push: /admin/events unsupported on worker", () => {
+  it("GET /admin/events returns the unified 404 envelope (no SSE delegate)", async () => {
+    const resp = await callAdmin("GET", "/admin/events");
+    expect(resp.status).toBe(404);
+    const body = (await resp.json()) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("NOT_FOUND");
+  });
+
+  it("POST /admin/events also 404s", async () => {
+    const resp = await callAdmin("POST", "/admin/events");
+    expect(resp.status).toBe(404);
+    expect(((await resp.json()) as { error: { code: string } }).error.code).toBe("NOT_FOUND");
   });
 });

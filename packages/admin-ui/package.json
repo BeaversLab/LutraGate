@@ -14,10 +14,7 @@
   "dependencies": {
     "@lutragate/core": "workspace:^",
     "@lutragate/shared": "workspace:*",
-    "@tauri-apps/plugin-opener": "^2",
-    "@tauri-apps/plugin-sql": "^2",
     "d3-scale": "^4.0.3",
-    "dexie": "^4.4.7",
     "i18next": "^27.1.1",
     "lucide-react": "^1.70.0",
     "react": "^19.1.0",
@@ -30,7 +27,6 @@
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.5.0",
-    "fake-indexeddb": "^6.2.7",
     "jsdom": "^26.1.0",
     "typescript": "^5.9.3",
     "vite": "^6.3.0",

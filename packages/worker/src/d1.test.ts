@@ -6,19 +6,7 @@ import { decryptApiKey, encryptApiKey, importEncryptionKey } from "@lutragate/co
 import { createHandler } from "./index";
 import { InMemoryKeyState, sha256Hex } from "@lutragate/core";
 import type { Fetcher } from "@lutragate/core";
-import migrationSql from "../migrations/0001_init.sql?raw";
-import migration2Sql from "../migrations/0002_provider_type.sql?raw";
-import migration3Sql from "../migrations/0003_provider_endpoints.sql?raw";
-import migration4Sql from "../migrations/0004_users_management_tokens.sql?raw";
-import migration5Sql from "../migrations/0005_access_keys_grants.sql?raw";
-import migration6Sql from "../migrations/0006_request_log_attribution.sql?raw";
-import migration7Sql from "../migrations/0007_quota_limits.sql?raw";
-import migration8Sql from "../migrations/0008_access_control.sql?raw";
-import migration9Sql from "../migrations/0009_management_credentials.sql?raw";
-import migration10Sql from "../migrations/0010_credentials_to_key.sql?raw";
-import migration11Sql from "../migrations/0011_log_key_index.sql?raw";
-import migration12Sql from "../migrations/0012_log_error_message.sql?raw";
-import migration13Sql from "../migrations/0013_log_cached_tokens.sql?raw";
+import { ALL_MIGRATIONS } from "./test-migrations";
 
 // 32-byte zero key in base64 (test only).
 const TEST_ENCRYPTION_KEY = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -83,7 +71,7 @@ async function seed(): Promise<{ providerId: string; keyId: string; encryptedKey
 
 beforeAll(async () => {
   // Apply the migration DDL (statements contain no embedded semicolons).
-  const statements = [migrationSql, migration2Sql, migration3Sql, migration4Sql, migration5Sql, migration6Sql, migration7Sql, migration8Sql, migration9Sql, migration10Sql, migration11Sql, migration12Sql, migration13Sql].join(";").split(";").map((s) => s.trim()).filter(Boolean);
+  const statements = ALL_MIGRATIONS.join(";").split(";").map((s) => s.trim()).filter(Boolean);
   await db().batch(statements.map((s) => db().prepare(s)));
 });
 

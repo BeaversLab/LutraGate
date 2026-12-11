@@ -152,3 +152,27 @@ it("forwards Qianfan Responses to v2 with the upstream model and credentials", a
   expect(request.headers.get("authorization")).toBe("Bearer qianfan-key");
   expect(await request.json()).toEqual({ model: channel.upstream_model, input: "ping", stream: true });
 });
+
+describe("forwardStreamed once-guard", () => {
+  it("invokes onError at most once even if pull throws and cancel is called", async () => {
+    let errorCalls = 0;
+    let flushCalls = 0;
+    const upstream = new Response(
+      new ReadableStream<Uint8Array>({
+        pull() {
+          throw new Error("boom");
+        },
+      }),
+      { status: 200 },
+    );
+    const res = forwardStreamed(upstream, {
+      onFlush: () => { flushCalls += 1; },
+      onError: () => { errorCalls += 1; },
+    });
+    const reader = res.body!.getReader();
+    await expect(reader.read()).rejects.toThrow("boom");
+    await reader.cancel("client abort").catch(() => {});
+    expect(errorCalls).toBe(1);
+    expect(flushCalls).toBe(0);
+  });
+});

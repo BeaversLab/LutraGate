@@ -1,6 +1,24 @@
 import type { LogRow } from "./api";
-import { LOG_COLUMNS } from "./logstore.sqlite";
-import { detectTauriInternals, type TauriInternals } from "./tauri";
+
+/** 列镜像 LogRow（api.ts），CSV 导出与 i18n 守卫的单一列清单。 */
+export const LOG_COLUMNS = [
+  "id",
+  "request_id",
+  "ts",
+  "client_model",
+  "upstream_model",
+  "provider_id",
+  "key_id",
+  "prompt_tokens",
+  "cached_tokens",
+  "completion_tokens",
+  "latency_ms",
+  "status",
+  "error_type",
+  "error_message",
+  "user_id",
+  "access_key_id",
+] as const;
 
 /**
  * CSV 导出（desktop 04）：导出**原始日志行全列**（分析可事后任意重做），
@@ -8,7 +26,6 @@ import { detectTauriInternals, type TauriInternals } from "./tauri";
  * 加引号、内部引号翻倍）。Web 用 Blob 下载，桌面走 save_text_file 保存对话框。
  */
 
-/** 列序与本地镜像/私库同源（LOG_COLUMNS，单一列镜像）。 */
 const CSV_COLUMNS = LOG_COLUMNS;
 
 function csvField(value: unknown): string {
@@ -37,22 +54,11 @@ export interface CsvIo {
   /** Web 下载缝（测试注入；缺省用 URL.createObjectURL）。 */
   createObjectURL?: (blob: Blob) => string;
   revokeObjectURL?: (url: string) => void;
-  /** 桌面探测缝（测试注入；缺省运行时探测）。 */
-  tauri?: TauriInternals | null;
 }
 
-/**
- * 导出当前命中的行：Web → Blob 下载（返回 "web"）；桌面 → 保存对话框
- * （save_text_file；返回 "saved" 或 "cancelled"，取消非错误）。
- */
-export async function exportCsv(defaultName: string, rows: LogRow[], io: CsvIo = {}): Promise<"web" | "saved" | "cancelled"> {
+/** 导出当前命中的行：Web Blob 下载（返回 "web"）。 */
+export async function exportCsv(defaultName: string, rows: LogRow[], io: CsvIo = {}): Promise<"web"> {
   const contents = logsToCsv(rows);
-  const internals = io.tauri !== undefined ? io.tauri : detectTauriInternals();
-  if (internals !== null) {
-    const saved = (await internals.invoke("save_text_file", { defaultName, contents })) as string | null;
-    return saved === null ? "cancelled" : "saved";
-  }
-
   const blob = new Blob([contents], { type: "text/csv;charset=utf-8" });
   const createObjectURL = io.createObjectURL ?? ((b: Blob) => URL.createObjectURL(b));
   const revokeObjectURL = io.revokeObjectURL ?? ((u: string) => URL.revokeObjectURL(u));

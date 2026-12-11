@@ -3,6 +3,8 @@ import {
   CachedConfigStore,
   createGatewayHandler,
   decryptApiKey,
+  GATEWAY_VERSION,
+  InMemoryKeyState,
   KeyResolveError,
   handleAdmin,
   importEncryptionKey,
@@ -45,11 +47,12 @@ export interface HandlerDeps {
  * config/cache/log implementations around them (spec §1).
  */
 export function createHandler(deps: HandlerDeps = {}) {
-  // Lazily-created per-isolate singletons: D1 cache (TTL 30s), AES key and
-  // the quota ledger (内存计数 + 惰性播种, ADR-0001).
+  // Lazily-created per-isolate singletons: D1 cache (TTL 30s), AES key,
+  // quota ledger (内存计数 + 惰性播种, ADR-0001) and key cooldown state.
   let cachedStore: CachedConfigStore | null = null;
   let encryptionKeyPromise: Promise<CryptoKey> | null = null;
   let quotaLedger: QuotaLedger | null = null;
+  const keyState: KeyState = deps.keyState ?? new InMemoryKeyState();
 
   const ensureCachedStore = (env: Env): CachedConfigStore | null => {
     if (!env.DB) return null;
@@ -95,7 +98,7 @@ export function createHandler(deps: HandlerDeps = {}) {
         return atob(key.encrypted_key);
       },
       logSink: deps.logSink ?? (env.DB ? new D1LogSink(env.DB, { now }) : null),
-      keyState: deps.keyState,
+      keyState,
       quota: ensureQuotaLedger(env),
       // 访问控制（access-control 02）：CF-Connecting-IP 由平台注入且保证真实性；
       // 测试环境未带该头时解析为 null（已设白名单 → 403，与线上语义一致）。
@@ -108,6 +111,20 @@ export function createHandler(deps: HandlerDeps = {}) {
 
   return async function fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+
+    // 发布信息与运行时能力声明（公开，与 wrangler.jsonc run_worker_first 对齐，ADR-0006）。
+    if (url.pathname === "/version" && request.method === "GET") {
+      return Response.json({
+        tag: "",
+        commit: "",
+        gateway_version: GATEWAY_VERSION,
+        runtime: "worker",
+        capabilities: {
+          sse: false,
+          local_tz: false,
+        },
+      });
+    }
 
     // Admin plane: fully separate auth surface (PRD F5.1); must be routed
     // before the gateway handler and never accepts /v1 credentials.
@@ -123,6 +140,7 @@ export function createHandler(deps: HandlerDeps = {}) {
         },
         encryptionKey: env.ENCRYPTION_KEY,
         invalidate: () => store?.invalidate(),
+        onCooldownReset: (keyId) => keyState.clearCooldown(keyId),
         // 与配额账本共用同一注入时钟（ADR-0005）：today=1 的窗口起点必须与
         // 429 判定同源，测试注入 clock 时两者不会分裂。
         now: () => (deps.clock ? deps.clock.now() : Date.now()),
