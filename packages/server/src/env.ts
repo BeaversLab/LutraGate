@@ -26,6 +26,11 @@ export interface ServerEnv {
    * 请求日志保留天数（LOG_RETENTION_DAYS，ADR-0006）：默认 14；0 表示永久保留不自动清理。
    */
   logRetentionDays?: number;
+  /**
+   * 可选内置 Web UI 静态资源目录（ASSETS_DIR）：供单二进制/sidecar 形态显式挂载
+   * admin-ui/dist；未设置时回落默认相对路径 `../../admin-ui/dist`。
+   */
+  assetsDir?: string | null;
 }
 
 function parsePort(raw: string | undefined): number {
@@ -74,5 +79,6 @@ export function loadEnv(
     tlsCertPath,
     tlsKeyPath,
     logRetentionDays: parseRetentionDays(source.LOG_RETENTION_DAYS),
+    assetsDir: source.ASSETS_DIR?.trim() ? source.ASSETS_DIR.trim() : null,
   };
 }

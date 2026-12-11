@@ -214,10 +214,10 @@ function clientIpFrom(request: Request, env: ServerEnv): string | null {
 // Entrypoint: `bun run src/index.ts`
 if (import.meta.main) {
   const env = loadEnv();
-  // 内置 Web 管理端缺省资产目录：镜像内 admin-ui dist（构建烤入）；不存在 = 关闭
-  //（本地纯 API 开发形态），不打扰现有工作流。
-  const defaultAssetsDir = resolve(import.meta.dir, "../../admin-ui/dist");
-  const assetsDir = existsSync(defaultAssetsDir) ? defaultAssetsDir : null;
+  // 内置 Web 管理端静态目录：优先 ASSETS_DIR（供单二进制/sidecar 形态挂载
+  // Contents/Resources/admin-ui），否则回落仓库/镜像内相对路径；不存在 = 关闭。
+  const candidateAssetsDir = env.assetsDir ?? resolve(import.meta.dir, "../../admin-ui/dist");
+  const assetsDir = existsSync(candidateAssetsDir) ? candidateAssetsDir : null;
   const app = createApp({ env, assetsDir });
   // 自签名证书 HTTPS（tailnet 不支持 tailscale cert 的部署形态）：给出证书对时启用
   // TLS；Bun 原生接受，WKWebView/浏览器经本机信任 CA 后直接可用，满足 macOS ATS。
